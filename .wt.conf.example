@@ -1,0 +1,6 @@
+# wt tiers: <tier> = <herdr agent kind> [native launch args...]
+# The orchestrator picks a tier by task difficulty: wt delegate reasoning "..."
+# Args after the kind are passed verbatim to the agent CLI at launch.
+reasoning = claude --model opus
+coding    = opencode --model opencode/kimi-k2
+review    = claude --model sonnet

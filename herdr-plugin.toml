@@ -1,0 +1,30 @@
+id = "jeffory.walkietalkie"
+name = "Walkietalkie"
+version = "0.2.0"
+min_herdr_version = "0.7.0"
+description = "Token-efficient cross-agent delegation: orchestrator agents spawn Claude/OpenCode/Antigravity workers in tabs, tasks and results travel as files under .wt/"
+platforms = ["linux", "macos"]
+
+# Installing the plugin installs wt on PATH and the instruction blocks into
+# each agent's global memory surface (Claude skill, OpenCode AGENTS.md,
+# Antigravity GEMINI.md). Idempotent and versioned.
+[[build]]
+command = ["./wt", "install"]
+
+[[actions]]
+id = "install-integrations"
+title = "Install/refresh wt agent integrations"
+contexts = ["workspace"]
+command = ["./wt", "install"]
+
+[[actions]]
+id = "integration-status"
+title = "Show wt integration status"
+contexts = ["workspace"]
+command = ["./wt", "install", "status"]
+
+[[actions]]
+id = "uninstall-integrations"
+title = "Remove wt agent integrations"
+contexts = ["workspace"]
+command = ["./wt", "uninstall", "all"]

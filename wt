@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+# wt — walkietalkie: token-efficient cross-agent delegation inside a Herdr session.
+# Orchestrator/worker model: tasks and results travel as files under .wt/,
+# workers run in sibling Herdr panes and receive only a tiny bootstrap prompt.
+set -euo pipefail
+
+# Anchor the mailbox at the git root (fall back to cwd) so wt works from
+# subdirectories and worktree workers can reference it absolutely.
+WT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+WT_DIR="$WT_ROOT/.wt"
+TASKS="$WT_DIR/tasks"
+RESULTS="$WT_DIR/results"
+DELEG="$WT_DIR/delegations.json"
+SESSION="$WT_DIR/session.json"
+
+die() { echo "wt: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+wt — walkietalkie for Herdr coding agents
+
+  wt delegate <tier|kind> "<task>" [--name x] [--dispose] [--worktree]
+                                                       spawn/reuse a worker, hand it a task file; prints delegation id
+                                                       --worktree: worker runs in an isolated git worktree
+  wt status                                            table of delegations: id, agent, state, result?
+  wt peek <name> [-n lines]                            read recent worker output (default 40 lines)
+  wt wait <id> [--timeout ms]                          wait for the worker to settle, print result file
+  wt result <id>                                       print result file
+  wt answer <name> "<text>"                            reply to a blocked worker
+  wt cancel <id>                                       interrupt a worker (sends esc), mark delegation cancelled
+  wt release <name>                                    close a worker tab wt created
+  wt clean                                             prune records/files of delegations whose worker is gone
+
+  wt install [claude|opencode|agy|all]                 install wt + instruction blocks into agents' global memory
+  wt install status                                    show per-agent integration status
+  wt uninstall [claude|opencode|agy|all]               remove integrations (and ~/.local/bin/wt symlink)
+
+Session verbs require HERDR_ENV=1 (run inside a Herdr-managed pane).
+EOF
+  exit "${1:-0}"
+}
+
+[ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ] && usage 0
+
+require_session() {
+  [ "${HERDR_ENV:-}" = 1 ] || die "not inside a Herdr session (HERDR_ENV != 1)"
+  command -v herdr >/dev/null || die "herdr not found on PATH"
+  command -v jq >/dev/null || die "jq not found on PATH"
+}
+
+init_dirs() {
+  mkdir -p "$TASKS" "$RESULTS"
+  [ -f "$WT_DIR/.gitignore" ] || printf '*\n' > "$WT_DIR/.gitignore"
+  [ -f "$DELEG" ] || echo '{}' > "$DELEG"
+  if [ ! -f "$SESSION" ]; then
+    jq -n --arg pane "${HERDR_PANE_ID:-}" --arg ws "${HERDR_WORKSPACE_ID:-}" \
+      '{orchestrator_pane:$pane, workspace:$ws}' > "$SESSION"
+  fi
+}
+
+deleg_get() { jq -r --arg id "$1" '.[$id] // empty | tojson' "$DELEG"; }
+# Result file location: worktree-local for worktree delegations, else main mailbox.
+result_path() { # id
+  local wtp
+  wtp=$(deleg_get "$1" | jq -r '.worktree // empty' 2>/dev/null || true)
+  if [ -n "$wtp" ]; then echo "$wtp/.wt/results/$1.md"; else echo "$RESULTS/$1.md"; fi
+}
+deleg_set() { # id json
+  local tmp; tmp=$(mktemp)
+  jq --arg id "$1" --argjson v "$2" '.[$id]=$v' "$DELEG" > "$tmp" && mv "$tmp" "$DELEG"
+}
+
+new_id() {
+  local n=1
+  while [ -e "$TASKS/t$n.md" ]; do n=$((n+1)); done
+  echo "t$n"
+}
+
+# Pick a unique live agent name based on kind.
+unique_name() {
+  local base="$1" name="$1" n=2
+  local live; live=$(herdr agent list 2>/dev/null | jq -r '..|.name? // empty' | sort -u)
+  while grep -qx "$name" <<<"$live"; do name="$base-$n"; n=$((n+1)); done
+  echo "$name"
+}
+
+# Find an idle keep-alive worker of this kind that wt created.
+find_reusable() {
+  local kind="$1"
+  jq -r --arg k "$kind" 'to_entries[] | select(.value.kind==$k and .value.dispose==false) | .value.name' "$DELEG" | sort -u | while read -r name; do
+    [ -n "$name" ] || continue
+    local st
+    st=$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.agent_status // empty' || true)
+    case "$st" in idle|done) echo "$name"; return 0;; esac
+  done | head -1
+}
+
+# Resolve a tier name from .wt.conf (project) or ~/.config/wt/config to
+# "kind [native-args...]". Lines: `tier = kind args...`. Echoes nothing if no match.
+resolve_tier() {
+  local tier="$1" f
+  for f in "$PWD/.wt.conf" "${XDG_CONFIG_HOME:-$HOME/.config}/wt/config"; do
+    [ -f "$f" ] || continue
+    local line
+    line=$(grep -E "^[[:space:]]*${tier}[[:space:]]*=" "$f" | head -1 || true)
+    if [ -n "$line" ]; then
+      sed -E 's/^[^=]*=[[:space:]]*//' <<<"$line"
+      return 0
+    fi
+  done
+  return 1
+}
+
+cmd_delegate() {
+  local kind="${1:-}"; shift || true
+  local task="${1:-}"; shift || true
+  [ -n "$kind" ] && [ -n "$task" ] || die "usage: wt delegate <kind> \"<task>\" [--name x] [--dispose]"
+  local name="" dispose=false worktree=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="$2"; shift 2;;
+      --dispose) dispose=true; shift;;
+      --worktree) worktree=true; shift;;
+      *) die "unknown option: $1";;
+    esac
+  done
+  init_dirs
+  # Tier resolution: "reasoning"/"coding"/etc from .wt.conf → kind + native args.
+  local tier="" agent_args=()
+  local resolved
+  if resolved=$(resolve_tier "$kind"); then
+    tier="$kind"
+    read -r -a resolved_arr <<<"$resolved"
+    kind="${resolved_arr[0]}"
+    agent_args=("${resolved_arr[@]:1}")
+  fi
+  local reuse_key="${tier:-$kind}"
+  local id; id=$(new_id)
+  printf '%s\n' "$task" > "$TASKS/$id.md"
+
+  local pane="" wt_path=""
+  if [ -z "$name" ] && [ "$dispose" = false ] && [ "$worktree" = false ]; then
+    name=$(find_reusable "$reuse_key" || true)
+  fi
+  if [ "$worktree" = false ] && [ -n "$name" ] && herdr agent get "$name" >/dev/null 2>&1; then
+    : # reuse existing worker
+  else
+    [ -n "$name" ] || name=$(unique_name "$reuse_key")
+    local worker_cwd="$WT_ROOT"
+    if [ "$worktree" = true ]; then
+      local wtc
+      wtc=$(herdr worktree create --cwd "$WT_ROOT" --label "wt-$name" --no-focus --json)
+      wt_path=$(jq -r '..|.path? // empty' <<<"$wtc" | head -1)
+      [ -n "$wt_path" ] || die "worktree create failed: $wtc"
+      worker_cwd="$wt_path"
+      # Mailbox for a worktree worker lives inside the worktree — paths outside
+      # its cwd trigger agent permission prompts.
+      mkdir -p "$wt_path/.wt/tasks" "$wt_path/.wt/results"
+      printf '*\n' > "$wt_path/.wt/.gitignore"
+      cp "$TASKS/$id.md" "$wt_path/.wt/tasks/$id.md"
+    fi
+    local created tab
+    created=$(herdr tab create --workspace "${HERDR_WORKSPACE_ID:?}" --cwd "$worker_cwd" --label "$name" --no-focus)
+    pane=$(jq -r '.result.root_pane.pane_id' <<<"$created")
+    tab=$(jq -r '.result.tab.tab_id' <<<"$created")
+    [ -n "$pane" ] && [ "$pane" != null ] || die "tab create failed: $created"
+    # The new pane's shell may not be at its prompt yet; retry briefly.
+    local start_cmd=(herdr agent start "$name" --kind "$kind" --pane "$pane")
+    [ ${#agent_args[@]} -gt 0 ] && start_cmd+=(-- "${agent_args[@]}")
+    local tries=0
+    until "${start_cmd[@]}" >/dev/null 2>&1; do
+      tries=$((tries+1))
+      [ "$tries" -lt 10 ] || { "${start_cmd[@]}" >/dev/null; break; }
+      sleep 0.5
+    done
+  fi
+
+  deleg_set "$id" "$(jq -n --arg name "$name" --arg kind "$reuse_key" --arg pane "$pane" --arg tab "${tab:-}" --arg wtp "$wt_path" --argjson d "$dispose" \
+    '{name:$name, kind:$kind, pane:$pane, tab:$tab, worktree:$wtp, dispose:$d, created_by_wt:($pane != "")}')"
+
+  # Freshly started agents can drop the first prompt; verify it took and retry.
+  # Relative to the worker's cwd (repo root, or its worktree) so the mailbox
+  # never looks like an external directory to the agent.
+  local bootstrap="Read .wt/tasks/$id.md, do the task, write your full result to .wt/results/$id.md, then stop."
+  local attempt
+  for attempt in 1 2 3; do
+    herdr agent prompt "$name" "$bootstrap" >/dev/null 2>&1 || true
+    local i
+    for i in 1 2 3 4 5 6; do
+      sleep 1
+      # Confirm the prompt actually landed: the task filename appears in the
+      # worker's terminal. Lifecycle state alone lies during agent startup.
+      if herdr agent read "$name" --source recent-unwrapped --lines 200 2>/dev/null | grep -q "$id\.md"; then
+        break 2
+      fi
+      [ -f "$(result_path "$id")" ] && break 2
+    done
+  done
+  echo "$id"
+}
+
+cmd_status() {
+  [ -f "$DELEG" ] || die "no delegations yet"
+  printf '%-6s %-14s %-10s %s\n' ID AGENT STATE RESULT
+  jq -r 'to_entries[] | "\(.key)\t\(.value.name)"' "$DELEG" | while IFS=$'\t' read -r id name; do
+    local st="gone"
+    st=$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.agent_status // empty' || true)
+    [ -n "$st" ] || st="gone"
+    local res="-"; [ -f "$(result_path "$id")" ] && res="yes"
+    printf '%-6s %-14s %-10s %s\n' "$id" "$name" "$st" "$res"
+  done
+}
+
+cmd_peek() {
+  local name="${1:-}"; shift || true
+  [ -n "$name" ] || die "usage: wt peek <name> [-n lines]"
+  local lines=40
+  [ "${1:-}" = "-n" ] && lines="$2"
+  herdr agent read "$name" --source recent-unwrapped --lines "$lines"
+}
+
+cmd_wait() {
+  local id="${1:-}"; shift || true
+  [ -n "$id" ] || die "usage: wt wait <id> [--timeout ms]"
+  local timeout_args=()
+  [ "${1:-}" = "--timeout" ] && timeout_args=(--timeout "$2")
+  local d; d=$(deleg_get "$id"); [ -n "$d" ] || die "unknown delegation: $id"
+  local name; name=$(jq -r '.name' <<<"$d")
+  herdr agent wait "$name" "${timeout_args[@]}" >/dev/null
+  local rp; rp=$(result_path "$id")
+  if [ -f "$rp" ]; then
+    cat "$rp"
+    if jq -e '.dispose == true' <<<"$d" >/dev/null; then cmd_release "$name"; fi
+  else
+    die "worker settled but no result at $rp — try: wt peek $name"
+  fi
+}
+
+cmd_result() {
+  local id="${1:-}"; [ -n "$id" ] || die "usage: wt result <id>"
+  local rp; rp=$(result_path "$id")
+  [ -f "$rp" ] || die "no result yet for $id"
+  cat "$rp"
+}
+
+cmd_answer() {
+  local name="${1:-}" text="${2:-}"
+  [ -n "$name" ] && [ -n "$text" ] || die "usage: wt answer <name> \"<text>\""
+  herdr agent prompt "$name" "$text" >/dev/null
+  echo "answered $name"
+}
+
+cmd_cancel() {
+  local id="${1:-}"; [ -n "$id" ] || die "usage: wt cancel <id>"
+  local d; d=$(deleg_get "$id"); [ -n "$d" ] || die "unknown delegation: $id"
+  local name; name=$(jq -r '.name' <<<"$d")
+  herdr agent send-keys "$name" esc >/dev/null 2>&1 || true
+  sleep 1
+  herdr agent send-keys "$name" esc >/dev/null 2>&1 || true
+  deleg_set "$id" "$(jq '.cancelled=true' <<<"$d")"
+  echo "cancelled $id ($name interrupted; tab left open — wt release $name to close)"
+}
+
+cmd_clean() {
+  [ -f "$DELEG" ] || { echo "nothing to clean"; return 0; }
+  local id name removed=0
+  while IFS=$'\t' read -r id name; do
+    if ! herdr agent get "$name" >/dev/null 2>&1; then
+      rm -f "$TASKS/$id.md" "$RESULTS/$id.md"
+      local tmp; tmp=$(mktemp)
+      jq --arg id "$id" 'del(.[$id])' "$DELEG" > "$tmp" && mv "$tmp" "$DELEG"
+      removed=$((removed+1))
+    fi
+  done < <(jq -r 'to_entries[] | "\(.key)\t\(.value.name)"' "$DELEG")
+  echo "cleaned $removed delegation(s)"
+}
+
+cmd_release() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: wt release <name>"
+  local pane tab
+  tab=$(jq -r --arg n "$name" '[.[] | select(.name==$n and .created_by_wt==true) | .tab // empty] | last // empty' "$DELEG")
+  if [ -n "$tab" ]; then
+    herdr tab close "$tab" >/dev/null
+    echo "released $name ($tab)"
+    return 0
+  fi
+  pane=$(jq -r --arg n "$name" '[.[] | select(.name==$n and .created_by_wt==true) | .pane] | last // empty' "$DELEG")
+  if [ -z "$pane" ]; then
+    pane=$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.pane_id // empty' || true)
+    [ -n "$pane" ] || die "cannot resolve pane for $name"
+    jq -e --arg n "$name" 'any(.[]; .name==$n and .created_by_wt==true)' "$DELEG" >/dev/null \
+      || die "refusing to close a pane wt did not create: $name"
+  fi
+  herdr pane close "$pane" >/dev/null
+  echo "released $name ($pane)"
+}
+
+# ---------- integration installer (herdr-style) ----------
+
+WT_INTEGRATION_VERSION=2
+CLAUDE_SKILL_DIR="$HOME/.claude/skills/wt"
+OPENCODE_MEMORY="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
+AGY_MEMORY="$HOME/.gemini/GEMINI.md"
+BIN_LINK="$HOME/.local/bin/wt"
+
+instruction_block() {
+  cat <<'EOF'
+# Walkietalkie (wt)
+
+If `HERDR_ENV=1` and `wt` is on PATH, you may delegate work to other coding
+agents in this Herdr session and check on them, token-efficiently:
+
+- `wt delegate <tier|kind> "<task>" [--name x] [--dispose] [--worktree]` —
+  spawn (or reuse) a worker agent in its own labeled tab. Kinds include
+  `claude`, `opencode`, `agy` (Antigravity), `codex`, `gemini`. If `.wt.conf`
+  defines tiers (e.g. `reasoning`, `coding`), prefer a tier and pick it by
+  task difficulty: `reasoning` for hard design/debugging, `coding` for
+  straightforward implementation. Use `--worktree` when the worker will edit
+  files you may also be editing — it gets an isolated git worktree and branch.
+  Prints a delegation id. Long task specs are fine — they travel as a file,
+  not through the prompt.
+- `wt status` — one line per delegation: id, agent, state, result present.
+- `wt peek <name> [-n lines]` — glance at a worker's recent output mid-task.
+- `wt wait <id> [--timeout ms]` — block until the worker settles, then print
+  its result file. `--dispose` workers are closed automatically after this.
+- `wt result <id>` — print a result already produced.
+- `wt answer <name> "<text>"` — reply to a worker shown as `blocked`
+  (peek first to see its question).
+- `wt cancel <id>` — interrupt a runaway worker.
+- `wt release <name>` — close a worker tab wt created.
+- `wt clean` — prune records of finished, released workers.
+
+Read only the result file, not the worker's transcript, unless debugging.
+Worktree workers commit on their own branch; merge or discard it afterwards.
+EOF
+}
+
+marker_begin() { echo "<!-- wt:integration v$WT_INTEGRATION_VERSION -->"; }
+
+# Replace or append the managed block in a memory file.
+install_block() {
+  local file="$1" tmp
+  mkdir -p "$(dirname "$file")"
+  touch "$file"
+  tmp=$(mktemp)
+  awk '/<!-- wt:integration v[0-9]+ -->/{skip=1} skip && /<!-- \/wt:integration -->/{skip=2; next} skip==1{next} {print} END{}' "$file" \
+    | awk '{l[NR]=$0} END{n=NR; while(n>0 && l[n]~/^[[:space:]]*$/) n--; for(i=1;i<=n;i++) print l[i]}' > "$tmp"
+  { cat "$tmp"; echo; marker_begin; instruction_block; echo "<!-- /wt:integration -->"; } > "$file"
+  rm -f "$tmp"
+}
+
+remove_block() {
+  local file="$1" tmp
+  [ -f "$file" ] || return 0
+  tmp=$(mktemp)
+  awk '/<!-- wt:integration v[0-9]+ -->/{skip=1} skip && /<!-- \/wt:integration -->/{skip=0; next} skip{next} {print}' "$file" > "$tmp"
+  mv "$tmp" "$file"
+}
+
+block_version() { # file -> version or empty
+  [ -f "$1" ] || return 0
+  sed -nE 's/.*<!-- wt:integration v([0-9]+) -->.*/\1/p' "$1" | head -1
+}
+
+install_bin() {
+  local src; src=$(readlink -f "$0")
+  mkdir -p "$(dirname "$BIN_LINK")"
+  if [ ! -e "$BIN_LINK" ]; then
+    ln -s "$src" "$BIN_LINK"
+    echo "linked $BIN_LINK -> $src"
+  fi
+}
+
+install_claude() {
+  mkdir -p "$CLAUDE_SKILL_DIR"
+  {
+    printf -- '---\nname: wt\ndescription: "Use when delegating work to other coding agents (OpenCode, Antigravity, Codex, ...) inside a Herdr session, checking a delegated worker, or when the user mentions walkietalkie or wt. Requires HERDR_ENV=1."\n---\n\n'
+    marker_begin
+    instruction_block
+    echo "<!-- /wt:integration -->"
+  } > "$CLAUDE_SKILL_DIR/SKILL.md"
+}
+
+surface_file() {
+  case "$1" in
+    claude) echo "$CLAUDE_SKILL_DIR/SKILL.md";;
+    opencode) echo "$OPENCODE_MEMORY";;
+    agy) echo "$AGY_MEMORY";;
+    *) die "unknown target: $1 (use claude|opencode|agy|all)";;
+  esac
+}
+
+cmd_install() {
+  local target="${1:-all}"
+  if [ "$target" = status ]; then
+    local t v
+    for t in claude opencode agy; do
+      v=$(block_version "$(surface_file "$t")")
+      if [ -z "$v" ]; then echo "$t: not installed ($(surface_file "$t"))"
+      elif [ "$v" = "$WT_INTEGRATION_VERSION" ]; then echo "$t: current (v$v) ($(surface_file "$t"))"
+      else echo "$t: outdated (v$v -> v$WT_INTEGRATION_VERSION) ($(surface_file "$t"))"
+      fi
+    done
+    return 0
+  fi
+  install_bin
+  local t
+  for t in claude opencode agy; do
+    [ "$target" = all ] || [ "$target" = "$t" ] || continue
+    case "$t" in
+      claude) install_claude;;
+      *) install_block "$(surface_file "$t")";;
+    esac
+    echo "$t: installed (v$WT_INTEGRATION_VERSION) ($(surface_file "$t"))"
+  done
+}
+
+cmd_uninstall() {
+  local target="${1:-all}" t
+  for t in claude opencode agy; do
+    [ "$target" = all ] || [ "$target" = "$t" ] || continue
+    case "$t" in
+      claude) rm -rf "$CLAUDE_SKILL_DIR";;
+      *) remove_block "$(surface_file "$t")";;
+    esac
+    echo "$t: removed"
+  done
+  if [ "$target" = all ] && [ -L "$BIN_LINK" ]; then
+    case "$(readlink -f "$BIN_LINK")" in
+      "$(readlink -f "$0")") rm -f "$BIN_LINK"; echo "removed $BIN_LINK";;
+    esac
+  fi
+}
+
+cmd="${1:-}"; shift || usage 1
+case "$cmd" in
+  install)   cmd_install "$@";;
+  uninstall) cmd_uninstall "$@";;
+  delegate|status|peek|wait|result|release|answer|cancel|clean)
+    require_session
+    "cmd_$cmd" "$@";;
+  *) usage 1;;
+esac
