@@ -71,9 +71,11 @@ deleg_set() { # id json
   jq --arg id "$1" --argjson v "$2" '.[$id]=$v' "$DELEG" > "$tmp" && mv "$tmp" "$DELEG"
 }
 
+# Atomically claim the next free task id (noclobber write beats a stat-then-write
+# race when two delegates run concurrently).
 new_id() {
   local n=1
-  while [ -e "$TASKS/t$n.md" ]; do n=$((n+1)); done
+  while ! ( set -C; : > "$TASKS/t$n.md" ) 2>/dev/null; do n=$((n+1)); done
   echo "t$n"
 }
 
@@ -88,7 +90,7 @@ unique_name() {
 # Find an idle keep-alive worker of this kind that wt created.
 find_reusable() {
   local kind="$1"
-  jq -r --arg k "$kind" 'to_entries[] | select(.value.kind==$k and .value.dispose==false) | .value.name' "$DELEG" | sort -u | while read -r name; do
+  jq -r --arg k "$kind" 'to_entries[] | select(.value.kind==$k and .value.dispose==false and (.value.cancelled != true)) | .value.name' "$DELEG" | sort -u | while read -r name; do
     [ -n "$name" ] || continue
     local st
     st=$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.agent_status // empty' || true)
@@ -96,16 +98,17 @@ find_reusable() {
   done | head -1
 }
 
-# Resolve a tier name from .wt.conf (project) or ~/.config/wt/config to
+# Resolve a tier name from .wt.conf (repo root) or ~/.config/wt/config to
 # "kind [native-args...]". Lines: `tier = kind args...`. Echoes nothing if no match.
 resolve_tier() {
   local tier="$1" f
-  for f in "$PWD/.wt.conf" "${XDG_CONFIG_HOME:-$HOME/.config}/wt/config"; do
+  for f in "$WT_ROOT/.wt.conf" "${XDG_CONFIG_HOME:-$HOME/.config}/wt/config"; do
     [ -f "$f" ] || continue
     local line
-    line=$(grep -E "^[[:space:]]*${tier}[[:space:]]*=" "$f" | head -1 || true)
+    # Literal key match (awk -v, no regex) so tier names with metacharacters work.
+    line=$(awk -F= -v t="$tier" '{k=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",k)} k==t {sub(/^[^=]*=[[:space:]]*/,""); print; exit}' "$f")
     if [ -n "$line" ]; then
-      sed -E 's/^[^=]*=[[:space:]]*//' <<<"$line"
+      echo "$line"
       return 0
     fi
   done
@@ -139,7 +142,7 @@ cmd_delegate() {
   local id; id=$(new_id)
   printf '%s\n' "$task" > "$TASKS/$id.md"
 
-  local pane="" wt_path=""
+  local pane="" wt_path="" wt_ws=""
   if [ -z "$name" ] && [ "$dispose" = false ] && [ "$worktree" = false ]; then
     name=$(find_reusable "$reuse_key" || true)
   fi
@@ -152,6 +155,7 @@ cmd_delegate() {
       local wtc
       wtc=$(herdr worktree create --cwd "$WT_ROOT" --label "wt-$name" --no-focus --json)
       wt_path=$(jq -r '..|.path? // empty' <<<"$wtc" | head -1)
+      wt_ws=$(jq -r '..|.workspace_id? // empty' <<<"$wtc" | head -1)
       [ -n "$wt_path" ] || die "worktree create failed: $wtc"
       worker_cwd="$wt_path"
       # Mailbox for a worktree worker lives inside the worktree — paths outside
@@ -176,8 +180,8 @@ cmd_delegate() {
     done
   fi
 
-  deleg_set "$id" "$(jq -n --arg name "$name" --arg kind "$reuse_key" --arg pane "$pane" --arg tab "${tab:-}" --arg wtp "$wt_path" --argjson d "$dispose" \
-    '{name:$name, kind:$kind, pane:$pane, tab:$tab, worktree:$wtp, dispose:$d, created_by_wt:($pane != "")}')"
+  deleg_set "$id" "$(jq -n --arg name "$name" --arg kind "$reuse_key" --arg pane "$pane" --arg tab "${tab:-}" --arg wtp "$wt_path" --arg wtws "$wt_ws" --argjson d "$dispose" \
+    '{name:$name, kind:$kind, pane:$pane, tab:$tab, worktree:$wtp, worktree_ws:$wtws, dispose:$d, created_by_wt:($pane != "")}')"
 
   # Freshly started agents can drop the first prompt; verify it took and retry.
   # Relative to the worker's cwd (repo root, or its worktree) so the mailbox
@@ -216,7 +220,10 @@ cmd_peek() {
   local name="${1:-}"; shift || true
   [ -n "$name" ] || die "usage: wt peek <name> [-n lines]"
   local lines=40
-  [ "${1:-}" = "-n" ] && lines="$2"
+  if [ "${1:-}" = "-n" ]; then
+    [ -n "${2:-}" ] || die "usage: wt peek <name> [-n lines]"
+    lines="$2"
+  fi
   herdr agent read "$name" --source recent-unwrapped --lines "$lines"
 }
 
@@ -224,11 +231,22 @@ cmd_wait() {
   local id="${1:-}"; shift || true
   [ -n "$id" ] || die "usage: wt wait <id> [--timeout ms]"
   local timeout_args=()
-  [ "${1:-}" = "--timeout" ] && timeout_args=(--timeout "$2")
+  if [ "${1:-}" = "--timeout" ]; then
+    [ -n "${2:-}" ] || die "usage: wt wait <id> [--timeout ms]"
+    timeout_args=(--timeout "$2")
+  fi
   local d; d=$(deleg_get "$id"); [ -n "$d" ] || die "unknown delegation: $id"
   local name; name=$(jq -r '.name' <<<"$d")
-  herdr agent wait "$name" "${timeout_args[@]}" >/dev/null
   local rp; rp=$(result_path "$id")
+  # A reused keep-alive worker may settle between queued tasks, so one agent-wait
+  # is not proof THIS delegation finished — re-wait while the result is missing.
+  # (${arr[@]+...} keeps empty-array expansion safe under set -u on bash 3.2.)
+  local waits=0
+  while [ ! -f "$rp" ] && [ "$waits" -lt 5 ]; do
+    herdr agent wait "$name" ${timeout_args[@]+"${timeout_args[@]}"} >/dev/null
+    waits=$((waits+1))
+    [ -f "$rp" ] || sleep 1
+  done
   if [ -f "$rp" ]; then
     cat "$rp"
     if jq -e '.dispose == true' <<<"$d" >/dev/null; then cmd_release "$name"; fi
@@ -264,15 +282,26 @@ cmd_cancel() {
 
 cmd_clean() {
   [ -f "$DELEG" ] || { echo "nothing to clean"; return 0; }
-  local id name removed=0
-  while IFS=$'\t' read -r id name; do
+  local id name wtp wtws removed=0
+  while IFS=$'\t' read -r id name wtp wtws; do
     if ! herdr agent get "$name" >/dev/null 2>&1; then
-      rm -f "$TASKS/$id.md" "$RESULTS/$id.md"
+      rm -f "$TASKS/$id.md" "$(result_path "$id")"
+      if [ -n "$wtp" ] && [ -d "$wtp" ]; then
+        # Remove the delegation's worktree; non-forced, so uncommitted work blocks
+        # removal and the worktree is left for the user to inspect.
+        if [ -n "$wtws" ]; then
+          herdr worktree remove --workspace "$wtws" >/dev/null 2>&1 || true
+        fi
+        if [ -d "$wtp" ]; then
+          git -C "$WT_ROOT" worktree remove "$wtp" >/dev/null 2>&1 \
+            || echo "left worktree in place (uncommitted changes?): $wtp" >&2
+        fi
+      fi
       local tmp; tmp=$(mktemp)
       jq --arg id "$id" 'del(.[$id])' "$DELEG" > "$tmp" && mv "$tmp" "$DELEG"
       removed=$((removed+1))
     fi
-  done < <(jq -r 'to_entries[] | "\(.key)\t\(.value.name)"' "$DELEG")
+  done < <(jq -r 'to_entries[] | "\(.key)\t\(.value.name)\t\(.value.worktree // "")\t\(.value.worktree_ws // "")"' "$DELEG")
   echo "cleaned $removed delegation(s)"
 }
 
@@ -363,12 +392,21 @@ block_version() { # file -> version or empty
   sed -nE 's/.*<!-- wt:integration v([0-9]+) -->.*/\1/p' "$1" | head -1
 }
 
+# readlink -f is missing on macOS < 12.3; fall back to a portable resolver.
+resolve_path() {
+  readlink -f "$1" 2>/dev/null \
+    || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null \
+    || echo "$1"
+}
+
 install_bin() {
-  local src; src=$(readlink -f "$0")
+  local src; src=$(resolve_path "$0")
   mkdir -p "$(dirname "$BIN_LINK")"
   if [ ! -e "$BIN_LINK" ]; then
     ln -s "$src" "$BIN_LINK"
     echo "linked $BIN_LINK -> $src"
+  elif [ "$(resolve_path "$BIN_LINK")" != "$src" ]; then
+    echo "warning: $BIN_LINK exists and points elsewhere ($(resolve_path "$BIN_LINK")); not replacing" >&2
   fi
 }
 
@@ -427,8 +465,8 @@ cmd_uninstall() {
     echo "$t: removed"
   done
   if [ "$target" = all ] && [ -L "$BIN_LINK" ]; then
-    case "$(readlink -f "$BIN_LINK")" in
-      "$(readlink -f "$0")") rm -f "$BIN_LINK"; echo "removed $BIN_LINK";;
+    case "$(resolve_path "$BIN_LINK")" in
+      "$(resolve_path "$0")") rm -f "$BIN_LINK"; echo "removed $BIN_LINK";;
     esac
   fi
 }
