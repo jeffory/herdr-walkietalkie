@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # wt — walkietalkie: token-efficient cross-agent delegation inside a Herdr session.
 # Orchestrator/worker model: tasks and results travel as files under .wt/,
-# workers run in sibling Herdr panes and receive only a tiny bootstrap prompt.
+# workers run in their own Herdr tabs (or git worktrees) and receive only a
+# tiny bootstrap prompt.
 set -euo pipefail
 
 # Anchor the mailbox at the git root (fall back to cwd) so wt works from
