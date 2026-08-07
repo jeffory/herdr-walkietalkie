@@ -13,7 +13,8 @@ context tokens.
 Herdr plugins run unsandboxed ([trust model](https://herdr.dev/docs/plugins/#trust-and-security)).
 Installing this plugin (its build step runs `./wt install`) writes exactly:
 
-- `~/.local/bin/wt` - symlink to the plugin's `wt` script (skipped if a `wt` already exists there)
+- `wt`, placed **next to your `herdr` binary** - `wt` is useless without `herdr`, so that directory is already on your PATH, which avoids the macOS problem that `~/.local/bin` is off the default PATH and `/usr/local/bin` usually needs `sudo` to create. It resolves `HERDR_BIN_PATH`, then `command -v herdr`, then probes `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, taking the first writable one and falling back to `~/.local/bin`. Override with `WT_BIN_DIR=/some/dir`. An unrelated `wt` already in that directory is left alone. Stale copies wt previously installed in the other candidate directories are removed, so nothing shadows the fresh one.
+  Installed as a **copy** by default - a plugin's build step runs in a staging checkout that Herdr relocates afterwards, so a symlink made there would dangle. It becomes a symlink when Herdr supplies `HERDR_PLUGIN_ROOT` (runtime actions), or when you set `WT_LINK=1`, which is what you want for a dev checkout.
 - `~/.claude/skills/wt/SKILL.md` - Claude Code skill (file is created/overwritten, nothing else in `~/.claude` is touched)
 - `~/.config/opencode/AGENTS.md` - appends a marker-delimited block (`<!-- wt:integration vN -->` … `<!-- /wt:integration -->`); your existing content is preserved
 - `~/.gemini/GEMINI.md` - same marker-delimited block
@@ -37,11 +38,20 @@ Plugin actions: `jeffory.walkietalkie.install-integrations`, `.integration-statu
 Or manually:
 
     git clone https://github.com/jeffory/herdr-walkietalkie && cd herdr-walkietalkie
-    ./wt install            # symlinks wt into ~/.local/bin and installs the
-                            # instruction block for Claude (skill), OpenCode
-                            # (global AGENTS.md) and Antigravity (GEMINI.md)
+    ./wt install            # puts wt next to your herdr binary (WT_LINK=1 to
+                            # symlink instead of copy, WT_BIN_DIR to choose the
+                            # directory) and installs the instruction block for
+                            # Claude (skill), OpenCode (global AGENTS.md) and
+                            # Antigravity (GEMINI.md)
     ./wt install status     # per-agent integration status, herdr-style
     ./wt uninstall all      # removes everything it installed
+
+Co-locating with `herdr` means PATH normally just works. If wt has to fall back
+to `~/.local/bin` - which is not on macOS's default `PATH` - it says so, and the
+fix is `export PATH="$HOME/.local/bin:$PATH"` in your shell rc. If your `herdr`
+came from Homebrew, `wt` lands in the Homebrew prefix; that works, though
+`brew doctor` may list it as an unbrewed file. Use `WT_BIN_DIR` to put it
+elsewhere.
 
 Requires `herdr` and `jq`; session verbs need to run inside a Herdr pane
 (`HERDR_ENV=1`). Integrations are marker-delimited blocks, replaced in place

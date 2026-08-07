@@ -33,8 +33,10 @@ wt — walkietalkie for Herdr coding agents
   wt clean                                             prune records/files of delegations whose worker is gone
 
   wt install [claude|opencode|agy|all]                 install wt + instruction blocks into agents' global memory
+                                                       wt goes next to your herdr binary (so it is on PATH);
+                                                       WT_BIN_DIR=dir overrides, WT_LINK=1 symlinks not copies
   wt install status                                    show per-agent integration status
-  wt uninstall [claude|opencode|agy|all]               remove integrations (and ~/.local/bin/wt symlink)
+  wt uninstall [claude|opencode|agy|all]               remove integrations (and the wt we installed on PATH)
 
 Session verbs require HERDR_ENV=1 (run inside a Herdr-managed pane).
 EOF
@@ -331,7 +333,9 @@ WT_INTEGRATION_VERSION=2
 CLAUDE_SKILL_DIR="$HOME/.claude/skills/wt"
 OPENCODE_MEMORY="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
 AGY_MEMORY="$HOME/.gemini/GEMINI.md"
-BIN_LINK="$HOME/.local/bin/wt"
+# Dirs to probe for an existing herdr binary (see bin_candidates), in herdr's
+# own self-lookup order. Colon-separated; overridable for tests.
+WT_BIN_PROBE="${WT_BIN_PROBE:-$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin}"
 
 instruction_block() {
   cat <<'EOF'
@@ -399,15 +403,108 @@ resolve_path() {
     || echo "$1"
 }
 
-install_bin() {
-  local src; src=$(resolve_path "$0")
-  mkdir -p "$(dirname "$BIN_LINK")"
-  if [ ! -e "$BIN_LINK" ]; then
-    ln -s "$src" "$BIN_LINK"
-    echo "linked $BIN_LINK -> $src"
-  elif [ "$(resolve_path "$BIN_LINK")" != "$src" ]; then
-    echo "warning: $BIN_LINK exists and points elsewhere ($(resolve_path "$BIN_LINK")); not replacing" >&2
+# True for something wt installed: a dangling link we left behind, or a live
+# link/copy of this script. False for a foreign `wt` we must not touch.
+is_our_wt() {
+  local p="$1"
+  [ -L "$p" ] && [ ! -e "$p" ] && return 0
+  [ -f "$p" ] && head -3 "$p" 2>/dev/null | grep -q 'walkietalkie'
+}
+
+# Dirs that could hold wt, most-preferred first. wt is useless without herdr,
+# so whichever dir already holds the herdr binary is on the user's PATH by
+# construction — a better bet than guessing, especially on macOS, where
+# ~/.local/bin is off the default PATH and /usr/local/bin often needs sudo to
+# create. Deliberately NOT resolved through symlinks: Homebrew's bin/herdr
+# points into Cellar/, and only bin/ is on PATH.
+bin_candidates() {
+  local h c
+  if [ -n "${HERDR_BIN_PATH:-}" ]; then
+    if [ -d "$HERDR_BIN_PATH" ]; then echo "$HERDR_BIN_PATH"; else dirname "$HERDR_BIN_PATH"; fi
   fi
+  h=$(command -v herdr 2>/dev/null || true)
+  [ -n "$h" ] && dirname "$h"
+  while IFS= read -r c; do
+    [ -n "$c" ] && [ -x "$c/herdr" ] && echo "$c"
+  done <<EOF
+$(printf '%s\n' "$WT_BIN_PROBE" | tr ':' '\n')
+EOF
+  echo "$HOME/.local/bin"   # always the last resort
+}
+
+# First candidate that exists and is writable; else ~/.local/bin, which we create.
+bin_dir() {
+  [ -n "${WT_BIN_DIR:-}" ] && { echo "$WT_BIN_DIR"; return 0; }
+  local c
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    if [ -d "$c" ] && [ -w "$c" ]; then echo "$c"; return 0; fi
+  done <<EOF
+$(bin_candidates)
+EOF
+  echo "$HOME/.local/bin"
+}
+
+# Drop wt copies we left in other candidate dirs, so a stale one cannot shadow
+# the fresh install on PATH.
+prune_other_bins() {
+  local keep="$1" c p
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    p="$c/wt"
+    [ "$p" = "$keep" ] && continue
+    if { [ -e "$p" ] || [ -L "$p" ]; } && is_our_wt "$p"; then
+      rm -f "$p" 2>/dev/null && echo "removed stale $p" || true
+    fi
+  done <<EOF
+$(bin_candidates)
+EOF
+  return 0
+}
+
+# Put wt on PATH. Herdr runs [[build]] inside a staging checkout that it
+# relocates afterwards, and build steps get no HERDR_PLUGIN_ROOT, so "$0" is
+# not a durable target there — a symlink made at build time dangles as soon as
+# the checkout moves. Link only against a root Herdr told us is stable;
+# otherwise install a copy, which survives relocation. Never fatal: a failure
+# here must not stop the agent integrations from installing.
+install_bin() {
+  local src mode dir dest
+  if [ -n "${HERDR_PLUGIN_ROOT:-}" ] && [ -f "$HERDR_PLUGIN_ROOT/wt" ]; then
+    src=$(resolve_path "$HERDR_PLUGIN_ROOT/wt"); mode=link
+  else
+    src=$(resolve_path "$0"); mode=copy
+  fi
+  [ "${WT_LINK:-0}" = 1 ] && mode=link
+  dir=$(bin_dir); dest="$dir/wt"
+
+  mkdir -p "$dir" 2>/dev/null || { echo "wt: cannot create $dir; skipping PATH install" >&2; return 0; }
+  # -e is false for a dangling symlink, so test -L too, or we can never repair one.
+  if { [ -e "$dest" ] || [ -L "$dest" ]; } && ! is_our_wt "$dest"; then
+    echo "warning: $dest exists and is not wt's; leaving it alone" >&2
+    return 0
+  fi
+
+  if [ "$mode" = link ] && [ "$(resolve_path "$dest")" = "$src" ]; then
+    :  # already pointing where we want
+  elif [ "$mode" = link ]; then
+    ln -sfn "$src" "$dest" && echo "linked $dest -> $src" \
+      || echo "wt: could not link $dest" >&2
+  else
+    local tmp="$dir/.wt.$$"
+    if cp "$src" "$tmp" 2>/dev/null && chmod +x "$tmp" && mv -f "$tmp" "$dest"; then
+      echo "installed $dest (copy of $src)"
+    else
+      rm -f "$tmp" 2>/dev/null || true
+      echo "wt: could not install $dest" >&2; return 0
+    fi
+  fi
+
+  prune_other_bins "$dest"
+  case ":$PATH:" in
+    *":$dir:"*) ;;
+    *) echo "note: $dir is not on PATH — add: export PATH=\"$dir:\$PATH\"" >&2;;
+  esac
 }
 
 install_claude() {
@@ -464,10 +561,20 @@ cmd_uninstall() {
     esac
     echo "$t: removed"
   done
-  if [ "$target" = all ] && [ -L "$BIN_LINK" ]; then
-    case "$(resolve_path "$BIN_LINK")" in
-      "$(resolve_path "$0")") rm -f "$BIN_LINK"; echo "removed $BIN_LINK";;
-    esac
+  # wt may be co-located with herdr rather than in ~/.local/bin, may be a copy
+  # rather than a link, and may be a dangling link from an older install — so
+  # sweep every candidate dir and test both kinds of existence.
+  if [ "$target" = all ]; then
+    local c p
+    while IFS= read -r c; do
+      [ -n "$c" ] || continue
+      p="$c/wt"
+      if { [ -e "$p" ] || [ -L "$p" ]; } && is_our_wt "$p"; then
+        rm -f "$p" 2>/dev/null && echo "removed $p" || true
+      fi
+    done <<EOF
+$(bin_candidates)
+EOF
   fi
 }
 
