@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Verifies `wt delegate --model`: what reaches `herdr agent start`, how it
+# merges with a tier's own model, and how it affects worker reuse.
+# Runs wt against a stubbed `herdr` in a sandboxed repo — no Herdr needed.
+set -uo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+WT_SRC="${WT_SRC:-$(dirname "$HERE")/wt}"
+ROOT=$(mktemp -d)
+trap 'rm -rf "$ROOT"' EXIT
+pass=0; fail=0
+
+ok() { # label condition-desc
+  if [ "$2" = 1 ]; then pass=$((pass+1)); printf '  ok   %s\n' "$1"
+  else fail=$((fail+1)); printf '  FAIL %s\n' "$1"; fi
+}
+has()   { grep -qF -- "$2" "$1" && echo 1 || echo 0; }
+hasnt() { grep -qF -- "$2" "$1" && echo 0 || echo 1; }
+
+# --- stub herdr -------------------------------------------------------------
+BIN="$ROOT/bin"; mkdir -p "$BIN"
+cat > "$BIN/herdr" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$HERDR_LOG"
+case "$1 ${2:-}" in
+  "agent list")   echo '{"result":{"agents":[]}}' ;;
+  "agent get")    grep -qx "$3" "$HERDR_LIVE" 2>/dev/null || exit 1
+                  echo '{"result":{"agent":{"agent_status":"idle"}}}' ;;
+  "tab create")   echo '{"result":{"root_pane":{"pane_id":"p1"},"tab":{"tab_id":"tab1"}}}' ;;
+  "agent start")  printf '%s\n' "$3" >> "$HERDR_LIVE" ;;
+  "agent prompt") ;;
+  "agent read")   echo 't1.md t2.md t3.md t4.md t5.md t6.md' ;;
+  *) ;;
+esac
+exit 0
+STUB
+chmod +x "$BIN/herdr"
+
+# --- sandbox ----------------------------------------------------------------
+# Fresh repo + empty XDG config so the real ~/.config/wt/config can't leak in.
+sandbox() {
+  rm -rf "$ROOT/repo" "$ROOT/home"
+  mkdir -p "$ROOT/repo" "$ROOT/home/.config"
+  git -C "$ROOT/repo" init -q
+  export HOME="$ROOT/home" XDG_CONFIG_HOME="$ROOT/home/.config"
+  export HERDR_ENV=1 HERDR_WORKSPACE_ID=ws1 HERDR_PANE_ID=p0
+  export PATH="$BIN:/usr/bin:/bin"
+  unset HERDR_PLUGIN_ROOT WT_BIN_DIR WT_LINK HERDR_BIN_PATH
+  export HERDR_LOG="$ROOT/repo/herdr.log" HERDR_LIVE="$ROOT/repo/live"
+  : > "$HERDR_LOG"; : > "$HERDR_LIVE"
+  cd "$ROOT/repo"
+}
+starts() { grep '^agent start' "$HERDR_LOG"; }          # every agent start
+last_start() { starts | tail -1 > "$ROOT/last"; echo "$ROOT/last"; }
+
+# 1. bare kind + --model
+sandbox
+"$WT_SRC" delegate claude "task" --model opus >/dev/null
+l=$(last_start)
+ok "bare kind: model passed after --" "$(has "$l" '-- --model opus')"
+ok "bare kind: kind untouched"        "$(has "$l" '--kind claude')"
+
+# 2. tier with no model of its own
+sandbox
+printf 'coding = opencode --foo bar\n' > .wt.conf
+"$WT_SRC" delegate coding "task" --model kimi-k2 >/dev/null
+l=$(last_start)
+ok "tier args preserved"        "$(has "$l" '-- --foo bar')"
+ok "tier + model appended"      "$(has "$l" '--foo bar --model kimi-k2')"
+
+# 3. tier that sets a model — explicit --model must REPLACE it
+sandbox
+printf 'reasoning = claude --model sonnet --verbose\n' > .wt.conf
+"$WT_SRC" delegate reasoning "task" --model opus >/dev/null
+l=$(last_start)
+ok "tier model replaced"        "$(has "$l" '--model opus')"
+ok "tier model gone"            "$(hasnt "$l" '--model sonnet')"
+ok "one --model only"           "$([ "$(grep -o -- '--model' "$l" | wc -l)" = 1 ] && echo 1 || echo 0)"
+ok "other tier args kept"       "$(has "$l" '--verbose')"
+
+# 4. tier using the --model=X form
+sandbox
+printf 'reasoning = claude --model=sonnet --verbose\n' > .wt.conf
+"$WT_SRC" delegate reasoning "task" --model opus >/dev/null
+l=$(last_start)
+ok "--model=X form replaced"    "$(hasnt "$l" '--model=sonnet')"
+ok "--model=X form: new model"  "$(has "$l" '--model opus')"
+
+# 5. no --model: unchanged behaviour
+sandbox
+printf 'coding = opencode --foo bar\n' > .wt.conf
+"$WT_SRC" delegate coding "task" >/dev/null
+l=$(last_start)
+ok "no --model: none injected"  "$(hasnt "$l" '--model')"
+ok "no --model: tier args kept" "$(has "$l" '-- --foo bar')"
+
+# 6. reuse: same tier + same model reuses the worker
+sandbox
+"$WT_SRC" delegate claude "one" --model opus >/dev/null
+"$WT_SRC" delegate claude "two" --model opus >/dev/null
+ok "same model reuses worker"   "$([ "$(starts | wc -l)" = 1 ] && echo 1 || echo 0)"
+
+# 7. no reuse across models
+sandbox
+"$WT_SRC" delegate claude "one" --model opus >/dev/null
+"$WT_SRC" delegate claude "two" --model sonnet >/dev/null
+ok "different model: new worker" "$([ "$(starts | wc -l)" = 2 ] && echo 1 || echo 0)"
+ok "second worker got sonnet"    "$(has "$(last_start)" '--model sonnet')"
+
+# 8. a modelless request must not adopt a model-bearing worker
+sandbox
+"$WT_SRC" delegate claude "one" --model opus >/dev/null
+"$WT_SRC" delegate claude "two" >/dev/null
+ok "modelless: does not reuse"   "$([ "$(starts | wc -l)" = 2 ] && echo 1 || echo 0)"
+
+# 9. the model is recorded on the delegation
+sandbox
+id=$("$WT_SRC" delegate claude "task" --model opus)
+ok "model stored in record" \
+   "$([ "$(jq -r --arg i "$id" '.[$i].model' .wt/delegations.json)" = opus ] && echo 1 || echo 0)"
+
+# 10. --name onto a live worker: model can't be changed, so warn and keep truth
+sandbox
+"$WT_SRC" delegate claude "one" --model opus >/dev/null
+err=$("$WT_SRC" delegate claude "two" --name claude --model sonnet 2>&1 >/dev/null)
+id2=$(jq -r 'to_entries|last|.key' .wt/delegations.json)
+ok "reuse warns model ignored"  "$(grep -q 'ignored' <<<"$err" && echo 1 || echo 0)"
+ok "reuse records live model"   "$([ "$(jq -r --arg i "$id2" '.[$i].model' .wt/delegations.json)" = opus ] && echo 1 || echo 0)"
+ok "reuse started no 2nd agent" "$([ "$(starts | wc -l)" = 1 ] && echo 1 || echo 0)"
+
+# 11. argument validation
+sandbox
+err=$("$WT_SRC" delegate claude "task" --model 2>&1 >/dev/null); rc=$?
+ok "--model with no value fails" "$([ "$rc" != 0 ] && grep -q 'needs a value' <<<"$err" && echo 1 || echo 0)"
+err=$("$WT_SRC" delegate claude "task" --bogus 2>&1 >/dev/null); rc=$?
+ok "unknown option still fails"  "$([ "$rc" != 0 ] && grep -q 'unknown option' <<<"$err" && echo 1 || echo 0)"
+
+printf '\nTOTAL passed=%d failed=%d\n' "$pass" "$fail"
+[ "$fail" = 0 ]

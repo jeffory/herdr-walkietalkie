@@ -20,8 +20,9 @@ usage() {
   cat <<'EOF'
 wt — walkietalkie for Herdr coding agents
 
-  wt delegate <tier|kind> "<task>" [--name x] [--dispose] [--worktree]
+  wt delegate <tier|kind> "<task>" [--model m] [--name x] [--dispose] [--worktree]
                                                        spawn/reuse a worker, hand it a task file; prints delegation id
+                                                       --model: passed to the agent CLI; overrides a model the tier sets
                                                        --worktree: worker runs in an isolated git worktree
   wt status                                            table of delegations: id, agent, state, result?
   wt peek <name> [-n lines]                            read recent worker output (default 40 lines)
@@ -89,10 +90,13 @@ unique_name() {
   echo "$name"
 }
 
-# Find an idle keep-alive worker of this kind that wt created.
+# Find an idle keep-alive worker of this kind and model that wt created.
+# Model is part of the identity: a worker running opus is not a substitute for
+# one asked for as sonnet. Records written before --model existed carry no
+# .model, so they only ever satisfy a request that names no model either.
 find_reusable() {
-  local kind="$1"
-  jq -r --arg k "$kind" 'to_entries[] | select(.value.kind==$k and .value.dispose==false and (.value.cancelled != true)) | .value.name' "$DELEG" | sort -u | while read -r name; do
+  local kind="$1" model="${2:-}"
+  jq -r --arg k "$kind" --arg m "$model" 'to_entries[] | select(.value.kind==$k and (.value.model // "")==$m and .value.dispose==false and (.value.cancelled != true)) | .value.name' "$DELEG" | sort -u | while read -r name; do
     [ -n "$name" ] || continue
     local st
     st=$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.agent_status // empty' || true)
@@ -120,10 +124,11 @@ resolve_tier() {
 cmd_delegate() {
   local kind="${1:-}"; shift || true
   local task="${1:-}"; shift || true
-  [ -n "$kind" ] && [ -n "$task" ] || die "usage: wt delegate <kind> \"<task>\" [--name x] [--dispose]"
-  local name="" dispose=false worktree=false
+  [ -n "$kind" ] && [ -n "$task" ] || die "usage: wt delegate <kind> \"<task>\" [--model m] [--name x] [--dispose]"
+  local name="" model="" dispose=false worktree=false
   while [ $# -gt 0 ]; do
     case "$1" in
+      --model) [ $# -ge 2 ] || die "--model needs a value"; model="$2"; shift 2;;
       --name) name="$2"; shift 2;;
       --dispose) dispose=true; shift;;
       --worktree) worktree=true; shift;;
@@ -140,16 +145,32 @@ cmd_delegate() {
     kind="${resolved_arr[0]}"
     agent_args=("${resolved_arr[@]:1}")
   fi
+  # An explicit --model replaces the tier's model rather than being appended, so
+  # the agent CLI never sees two of them. Only the long form is recognised: a
+  # tier written with a short -m keeps it and would end up with both.
+  if [ -n "$model" ]; then
+    local merged=() skip=0 a
+    for a in ${agent_args[@]+"${agent_args[@]}"}; do
+      if [ "$skip" = 1 ]; then skip=0; continue; fi
+      case "$a" in
+        --model) skip=1;;
+        --model=*) ;;
+        *) merged+=("$a");;
+      esac
+    done
+    agent_args=(${merged[@]+"${merged[@]}"} --model "$model")
+  fi
   local reuse_key="${tier:-$kind}"
   local id; id=$(new_id)
   printf '%s\n' "$task" > "$TASKS/$id.md"
 
   local pane="" wt_path="" wt_ws=""
   if [ -z "$name" ] && [ "$dispose" = false ] && [ "$worktree" = false ]; then
-    name=$(find_reusable "$reuse_key" || true)
+    name=$(find_reusable "$reuse_key" "$model" || true)
   fi
+  local reused=false
   if [ "$worktree" = false ] && [ -n "$name" ] && herdr agent get "$name" >/dev/null 2>&1; then
-    : # reuse existing worker
+    reused=true
   else
     [ -n "$name" ] || name=$(unique_name "$reuse_key")
     local worker_cwd="$WT_ROOT"
@@ -182,8 +203,20 @@ cmd_delegate() {
     done
   fi
 
-  deleg_set "$id" "$(jq -n --arg name "$name" --arg kind "$reuse_key" --arg pane "$pane" --arg tab "${tab:-}" --arg wtp "$wt_path" --arg wtws "$wt_ws" --argjson d "$dispose" \
-    '{name:$name, kind:$kind, pane:$pane, tab:$tab, worktree:$wtp, worktree_ws:$wtws, dispose:$d, created_by_wt:($pane != "")}')"
+  # A live worker keeps whatever model it was started with — you cannot change
+  # it by asking. Record that, not what this call wanted, or the next reuse
+  # lookup would match on a model the worker is not actually running.
+  if [ "$reused" = true ]; then
+    local live_model
+    live_model=$(jq -r --arg n "$name" '[to_entries[]|select(.value.name==$n)|.value.model // ""]|last // ""' "$DELEG")
+    if [ -n "$model" ] && [ "$model" != "$live_model" ]; then
+      echo "wt: reusing live worker $name — --model $model ignored (it runs ${live_model:-the agent default})" >&2
+    fi
+    model="$live_model"
+  fi
+
+  deleg_set "$id" "$(jq -n --arg name "$name" --arg kind "$reuse_key" --arg model "$model" --arg pane "$pane" --arg tab "${tab:-}" --arg wtp "$wt_path" --arg wtws "$wt_ws" --argjson d "$dispose" \
+    '{name:$name, kind:$kind, model:$model, pane:$pane, tab:$tab, worktree:$wtp, worktree_ws:$wtws, dispose:$d, created_by_wt:($pane != "")}')"
 
   # Freshly started agents can drop the first prompt; verify it took and retry.
   # Relative to the worker's cwd (repo root, or its worktree) so the mailbox
@@ -329,7 +362,7 @@ cmd_release() {
 
 # ---------- integration installer (herdr-style) ----------
 
-WT_INTEGRATION_VERSION=2
+WT_INTEGRATION_VERSION=3
 CLAUDE_SKILL_DIR="$HOME/.claude/skills/wt"
 OPENCODE_MEMORY="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
 AGY_MEMORY="$HOME/.gemini/GEMINI.md"
@@ -344,12 +377,14 @@ instruction_block() {
 If `HERDR_ENV=1` and `wt` is on PATH, you may delegate work to other coding
 agents in this Herdr session and check on them, token-efficiently:
 
-- `wt delegate <tier|kind> "<task>" [--name x] [--dispose] [--worktree]` —
+- `wt delegate <tier|kind> "<task>" [--model m] [--name x] [--dispose] [--worktree]` —
   spawn (or reuse) a worker agent in its own labeled tab. Kinds include
   `claude`, `opencode`, `agy` (Antigravity), `codex`, `gemini`. If `.wt.conf`
   defines tiers (e.g. `reasoning`, `coding`), prefer a tier and pick it by
   task difficulty: `reasoning` for hard design/debugging, `coding` for
-  straightforward implementation. Use `--worktree` when the worker will edit
+  straightforward implementation. `--model` picks a specific model for this
+  worker and overrides the tier's; prefer the tier unless you have a concrete
+  reason to name a model. Use `--worktree` when the worker will edit
   files you may also be editing — it gets an isolated git worktree and branch.
   Prints a delegation id. Long task specs are fine — they travel as a file,
   not through the prompt.

@@ -1,6 +1,6 @@
 id = "jeffory.walkietalkie"
 name = "Walkietalkie"
-version = "0.3.1"
+version = "0.4.0"
 min_herdr_version = "0.7.0"
 description = "Token-efficient cross-agent delegation: orchestrator agents spawn Claude/OpenCode/Antigravity workers in tabs, tasks and results travel as files under .wt/"
 platforms = ["linux", "macos"]

@@ -60,6 +60,7 @@ on upgrade - your own memory-file content is untouched.
 ## Usage
 
     wt delegate opencode "implement the parser per docs/spec.md"
+    wt delegate claude "audit the auth flow" --model opus   # pick the model
     wt status                     # id, agent, state, result present
     wt peek opencode              # glance at recent worker output
     wt wait t1                    # block until settled, print the result
@@ -75,6 +76,14 @@ orchestrator can pick by task complexity (see `.wt.conf.example`):
     reasoning = claude --model opus
     coding    = opencode --model kimi-k2
 
+`--model m` on `delegate` names a model for one worker, and replaces the one
+its tier sets rather than adding a second `--model` to the agent's command
+line (only the long form is recognised — a tier written with `-m` keeps it).
+The model is part of a worker's identity for pooling: a request for a
+different model gets its own worker instead of reusing a mismatched one. A
+worker that is already running cannot change model, so `--model` alongside an
+explicit `--name` that resolves to a live worker is ignored, with a warning.
+
 ## Example
 
 You rarely run `wt` yourself - your agents do. With the integrations
@@ -88,3 +97,15 @@ or from OpenCode:
 
 > Use wt to spawn a claude reviewer for the current diff and address
 > whatever it finds.
+
+## Tests
+
+    test/run.sh
+
+Needs only bash, git and jq — `herdr` is stubbed, so no session is required.
+`delegate_test.sh` checks what reaches `herdr agent start` and how workers are
+pooled; `install_test.sh` checks where wt lands on PATH, that a plugin-store
+install survives Herdr relocating its build checkout, and that an unrelated
+`wt` is never clobbered. The install suite pins `HOME`, `PATH` and
+`WT_BIN_PROBE` inside its sandbox and asserts the caller's own `wt` is
+untouched — without that, its pruning and uninstall cases delete your install.
