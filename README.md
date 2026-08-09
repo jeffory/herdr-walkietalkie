@@ -95,9 +95,17 @@ itself an agent, so a human at a shell never gets it typed at them. And the
 instruction block tells orchestrators not to end a turn with a delegation
 unsettled, and to run `wt status` at the start of any turn with work
 outstanding. The ping is best effort — a worker that won't shell out just skips
-it — so `wt wait` and `wt status` remain the reliable path. A worker shown as
-`gone` with no result finished without writing one; its transcript went with
-its tab, so re-delegate.
+it — so `wt wait` and `wt status` remain the reliable path.
+
+Workers also settle without ever writing a result, having done the work and
+merely narrated it. That evidence lives in the terminal and dies with the tab,
+so `wt wait` scrapes it into the result file before giving up, marks the
+delegation `salvaged`, and exits non-zero; the tab is left open even under
+`--dispose`. `wt status` shows `salvaged` rather than `yes`, and `wt result`
+says so on stderr, because a transcript tail is evidence of what happened, not
+the deliverable — read it to decide what went wrong, then usually re-delegate.
+This only works while you are waiting: a worker shown as `gone` with no result
+took its transcript with it.
 
 ## Example
 

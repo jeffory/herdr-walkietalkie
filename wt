@@ -27,6 +27,8 @@ wt — walkietalkie for Herdr coding agents
   wt status                                            table of delegations: id, agent, state, result?
   wt peek <name> [-n lines]                            read recent worker output (default 40 lines)
   wt wait <id> [--timeout ms]                          wait for the worker to settle, print result file
+                                                       settled with no result: salvages its terminal there,
+                                                       marks it salvaged, exits non-zero, keeps the tab open
   wt result <id>                                       print result file
   wt answer <name> "<text>"                            reply to a blocked worker
   wt cancel <id>                                       interrupt a worker (sends esc), mark delegation cancelled
@@ -257,11 +259,16 @@ cmd_delegate() {
 cmd_status() {
   [ -f "$DELEG" ] || die "no delegations yet"
   printf '%-6s %-14s %-10s %s\n' ID AGENT STATE RESULT
-  jq -r 'to_entries[] | "\(.key)\t\(.value.name)"' "$DELEG" | while IFS=$'\t' read -r id name; do
+  jq -r 'to_entries[] | "\(.key)\t\(.value.name)\t\(.value.salvaged // false)"' "$DELEG" | while IFS=$'\t' read -r id name sal; do
     local st="gone"
     st=$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.agent_status // empty' || true)
     [ -n "$st" ] || st="gone"
-    local res="-"; [ -f "$(result_path "$id")" ] && res="yes"
+    # `salvaged` is a scraped transcript, not a result the worker wrote — worth
+    # its own state here so it is never skimmed past as a success.
+    local res="-"
+    if [ -f "$(result_path "$id")" ]; then
+      if [ "$sal" = true ]; then res="salvaged"; else res="yes"; fi
+    fi
     printf '%-6s %-14s %-10s %s\n' "$id" "$name" "$st" "$res"
   done
 }
@@ -301,6 +308,25 @@ cmd_wait() {
     cat "$rp"
     if jq -e '.dispose == true' <<<"$d" >/dev/null; then cmd_release "$name"; fi
   else
+    # The worker settled without writing a result — but it may well have done
+    # the work and just narrated it. That evidence lives in its terminal and
+    # dies with the tab, so scrape it here, while the tab is still open, rather
+    # than leave the caller with nothing recoverable. Deliberately not released
+    # even under --dispose: something went wrong and the live tab is worth more
+    # than the tidiness.
+    local salvage=""
+    salvage=$(herdr agent read "$name" --source recent-unwrapped --lines 400 2>/dev/null || true)
+    if grep -q '[^[:space:]]' <<<"$salvage"; then
+      { printf '<!-- wt: SALVAGED TRANSCRIPT — %s (%s)\n' "$id" "$name"
+        printf '     The worker settled without writing a result; this is the tail of its\n'
+        printf '     terminal, not something it wrote for you. Evidence, not deliverable. -->\n\n'
+        printf '%s\n' "$salvage"
+      } > "$rp"
+      deleg_set "$id" "$(jq '.salvaged=true' <<<"$d")"
+      echo "wt: $id settled with no result — salvaged its transcript to $rp (tab left open: wt peek $name)" >&2
+      cat "$rp"
+      return 1
+    fi
     die "worker settled but no result at $rp — try: wt peek $name"
   fi
 }
@@ -309,6 +335,9 @@ cmd_result() {
   local id="${1:-}"; [ -n "$id" ] || die "usage: wt result <id>"
   local rp; rp=$(result_path "$id")
   [ -f "$rp" ] || die "no result yet for $id"
+  if jq -e --arg i "$id" '.[$i].salvaged == true' "$DELEG" >/dev/null 2>&1; then
+    echo "wt: $id is a salvaged transcript, not a result the worker wrote" >&2
+  fi
   cat "$rp"
 }
 
@@ -377,7 +406,7 @@ cmd_release() {
 
 # ---------- integration installer (herdr-style) ----------
 
-WT_INTEGRATION_VERSION=4
+WT_INTEGRATION_VERSION=5
 CLAUDE_SKILL_DIR="$HOME/.claude/skills/wt"
 OPENCODE_MEMORY="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
 AGY_MEMORY="$HOME/.gemini/GEMINI.md"
@@ -407,6 +436,12 @@ agents in this Herdr session and check on them, token-efficiently:
 - `wt peek <name> [-n lines]` — glance at a worker's recent output mid-task.
 - `wt wait <id> [--timeout ms]` — block until the worker settles, then print
   its result file. `--dispose` workers are closed automatically after this.
+  If the worker settles without ever writing a result, wt scrapes its terminal
+  into the result file instead and exits non-zero; `wt status` then shows
+  `salvaged`. Salvaged text is evidence of what the worker did, not a result it
+  wrote for you — read it to decide what went wrong, then usually re-delegate.
+  The tab is left open in that case, even under `--dispose`, so you can `wt
+  peek` it.
 - `wt result <id>` — print a result already produced.
 - `wt answer <name> "<text>"` — reply to a worker shown as `blocked`
   (peek first to see its question).
@@ -420,7 +455,9 @@ orchestrator on its own — the result just sits in `.wt/` unread. A finished
 worker does try to prompt you (`wt: t3 finished — run: wt result t3`); treat
 that as a courtesy, not a guarantee, and run `wt status` at the start of any
 turn with work outstanding. A worker shown as `gone` with no result finished
-without writing one and its transcript went with its tab — re-delegate it.
+without writing one and its transcript went with its tab — re-delegate it. That
+is what `wt wait` salvaging protects against, so prefer waiting to polling when
+you can afford to block.
 
 Read only the result file, not the worker's transcript, unless debugging.
 Worktree workers commit on their own branch; merge or discard it afterwards.

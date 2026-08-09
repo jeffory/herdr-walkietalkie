@@ -30,7 +30,11 @@ case "$1 ${2:-}" in
   "tab create")   echo '{"result":{"root_pane":{"pane_id":"p1"},"tab":{"tab_id":"tab1"}}}' ;;
   "agent start")  printf '%s\n' "$3" >> "$HERDR_LIVE" ;;
   "agent prompt") ;;
-  "agent read")   echo 't1.md t2.md t3.md t4.md t5.md t6.md' ;;
+  "agent wait")   ;;
+  # HERDR_READ fakes a worker's terminal for salvage tests. The default keeps
+  # delegate's "did the prompt land?" grep satisfied, so it stays fast.
+  "agent read")   if [ -n "${HERDR_READ:-}" ]; then printf '%s\n' "$HERDR_READ"
+                  else echo 't1.md t2.md t3.md t4.md t5.md t6.md'; fi ;;
   *) ;;
 esac
 exit 0
@@ -46,7 +50,7 @@ sandbox() {
   export HOME="$ROOT/home" XDG_CONFIG_HOME="$ROOT/home/.config"
   export HERDR_ENV=1 HERDR_WORKSPACE_ID=ws1 HERDR_PANE_ID=p0
   export PATH="$BIN:/usr/bin:/bin"
-  unset HERDR_PLUGIN_ROOT WT_BIN_DIR WT_LINK HERDR_BIN_PATH
+  unset HERDR_PLUGIN_ROOT WT_BIN_DIR WT_LINK HERDR_BIN_PATH HERDR_READ
   export HERDR_LOG="$ROOT/repo/herdr.log" HERDR_LIVE="$ROOT/repo/live"
   : > "$HERDR_LOG"; : > "$HERDR_LIVE"
   cd "$ROOT/repo"
@@ -157,6 +161,38 @@ id=$("$WT_SRC" delegate claude "task")
 l=$(prompts)
 ok "no ping when pane is not an agent" "$(hasnt "$l" 'herdr agent prompt')"
 ok "bootstrap intact without a ping"   "$(has "$l" "Read .wt/tasks/$id.md")"
+
+# 14. a worker that wrote a result is untouched by any of the salvage path
+sandbox
+id=$("$WT_SRC" delegate claude "task")
+echo 'the real result' > ".wt/results/$id.md"
+out=$("$WT_SRC" wait "$id" 2>/dev/null); rc=$?
+ok "wait: prints the result"    "$([ "$rc" = 0 ] && grep -q 'the real result' <<<"$out" && echo 1 || echo 0)"
+ok "wait: not marked salvaged"  "$([ "$(jq -r --arg i "$id" '.[$i].salvaged // false' .wt/delegations.json)" = false ] && echo 1 || echo 0)"
+
+# 15. settled with no result — scrape the terminal before the tab takes it away
+sandbox
+id=$("$WT_SRC" delegate claude "task" --dispose)
+export HERDR_READ='I fixed the parser but forgot to write the file'
+err=$("$WT_SRC" wait "$id" 2>&1 >/dev/null); rc=$?
+ok "salvage: exits non-zero"        "$([ "$rc" != 0 ] && echo 1 || echo 0)"
+ok "salvage: warns on stderr"       "$(grep -q 'salvaged its transcript' <<<"$err" && echo 1 || echo 0)"
+ok "salvage: transcript captured"   "$(grep -q 'forgot to write the file' ".wt/results/$id.md" && echo 1 || echo 0)"
+ok "salvage: file marked as such"   "$(grep -q 'SALVAGED TRANSCRIPT' ".wt/results/$id.md" && echo 1 || echo 0)"
+ok "salvage: record flagged"        "$([ "$(jq -r --arg i "$id" '.[$i].salvaged' .wt/delegations.json)" = true ] && echo 1 || echo 0)"
+ok "salvage: status says salvaged"  "$("$WT_SRC" status 2>/dev/null | grep -q salvaged && echo 1 || echo 0)"
+ok "salvage: --dispose tab kept"    "$(hasnt "$HERDR_LOG" 'tab close')"
+ok "salvage: wt result warns"       "$("$WT_SRC" result "$id" 2>&1 >/dev/null | grep -q 'not a result the worker wrote' && echo 1 || echo 0)"
+unset HERDR_READ
+
+# 16. nothing to salvage — fail as before rather than leave an empty result
+sandbox
+id=$("$WT_SRC" delegate claude "task")
+export HERDR_READ='   '
+err=$("$WT_SRC" wait "$id" 2>&1 >/dev/null); rc=$?
+ok "empty transcript: still fails"    "$([ "$rc" != 0 ] && grep -q 'no result at' <<<"$err" && echo 1 || echo 0)"
+ok "empty transcript: no result file" "$(test ! -f ".wt/results/$id.md" && echo 1 || echo 0)"
+unset HERDR_READ
 
 printf '\nTOTAL passed=%d failed=%d\n' "$pass" "$fail"
 [ "$fail" = 0 ]
