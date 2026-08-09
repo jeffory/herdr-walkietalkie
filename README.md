@@ -64,6 +64,7 @@ on upgrade - your own memory-file content is untouched.
     wt status                     # id, agent, state, result present
     wt peek opencode              # glance at recent worker output
     wt wait t1                    # block until settled, print the result
+    wt wait --any                 # block until whichever worker lands first
     wt answer opencode "yes, use sqlite"   # unblock a worker asking a question
     wt cancel t1                  # interrupt a runaway worker
     wt delegate claude "review the uncommitted diff" --dispose
@@ -107,6 +108,18 @@ the deliverable — read it to decide what went wrong, then usually re-delegate.
 This only works while you are waiting: a worker shown as `gone` with no result
 took its transcript with it.
 
+Waiting on one id at a time wastes the whole point of fanning work out, so
+`wt wait --any` blocks until whichever delegation lands first, naming it on
+stderr and printing its result on stdout. Loop on it until it reports nothing
+outstanding. A delegation stays outstanding until a wait has actually handed it
+to you — not merely until its result file exists — so a worker that finishes
+while you are reading the previous result is never skipped. Since
+`herdr agent wait` takes a single target there is nothing to multiplex against,
+so this polls the mailbox; it gives up rather than hang once none of the
+workers is `working`, printing what each one is doing instead, because a
+`blocked` worker wants `wt answer` and a settled one wants `wt wait <id>`,
+the form that salvages.
+
 ## Example
 
 You rarely run `wt` yourself - your agents do. With the integrations
@@ -126,6 +139,8 @@ or from OpenCode:
     test/run.sh
 
 Needs only bash, git and jq — `herdr` is stubbed, so no session is required.
+Takes about a minute: the waiting paths are polled in real time rather than
+faked, so those cases cost wall-clock.
 `delegate_test.sh` checks what reaches `herdr agent start` and how workers are
 pooled; `install_test.sh` checks where wt lands on PATH, that a plugin-store
 install survives Herdr relocating its build checkout, and that an unrelated

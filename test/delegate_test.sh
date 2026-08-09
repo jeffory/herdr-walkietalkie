@@ -194,5 +194,44 @@ ok "empty transcript: still fails"    "$([ "$rc" != 0 ] && grep -q 'no result at
 ok "empty transcript: no result file" "$(test ! -f ".wt/results/$id.md" && echo 1 || echo 0)"
 unset HERDR_READ
 
+# 17. --any returns whichever delegation has landed, not the first delegated
+sandbox
+a=$("$WT_SRC" delegate claude "one" --name w-a)
+b=$("$WT_SRC" delegate claude "two" --name w-b)
+echo 'second worker done' > ".wt/results/$b.md"
+out=$("$WT_SRC" wait --any 2>"$ROOT/err"); rc=$?
+ok "--any: exits 0"              "$([ "$rc" = 0 ] && echo 1 || echo 0)"
+ok "--any: prints that result"   "$(grep -q 'second worker done' <<<"$out" && echo 1 || echo 0)"
+ok "--any: names the id"         "$(grep -q "$b landed" "$ROOT/err" && echo 1 || echo 0)"
+ok "--any: marks it delivered"   "$([ "$(jq -r --arg i "$b" '.[$i].delivered' .wt/delegations.json)" = true ] && echo 1 || echo 0)"
+ok "--any: leaves the other"     "$([ "$(jq -r --arg i "$a" '.[$i].delivered // false' .wt/delegations.json)" = false ] && echo 1 || echo 0)"
+
+# 18. a result that landed while the previous one was being handled is not
+# skipped: outstanding means undelivered, not resultless.
+echo 'first worker done' > ".wt/results/$a.md"
+out=$("$WT_SRC" wait --any 2>/dev/null); rc=$?
+ok "--any: picks up the backlog" "$([ "$rc" = 0 ] && grep -q 'first worker done' <<<"$out" && echo 1 || echo 0)"
+err=$("$WT_SRC" wait --any 2>&1 >/dev/null); rc=$?
+ok "--any: then reports drained" "$([ "$rc" != 0 ] && grep -q 'nothing outstanding' <<<"$err" && echo 1 || echo 0)"
+
+# 19. --any gives up rather than hang once no worker is working, and says what
+# each one is actually doing (the stub reports idle).
+sandbox
+id=$("$WT_SRC" delegate claude "task")
+err=$("$WT_SRC" wait --any 2>&1 >/dev/null); rc=$?
+ok "--any: stops when idle"      "$([ "$rc" != 0 ] && grep -q 'no worker is working' <<<"$err" && echo 1 || echo 0)"
+ok "--any: reports worker state" "$(grep -qE "$id +claude +idle" <<<"$err" && echo 1 || echo 0)"
+ok "--any: points at salvage"    "$(grep -q 'wt wait <id> salvages' <<<"$err" && echo 1 || echo 0)"
+
+# 20. --any timeout and argument validation
+sandbox
+id=$("$WT_SRC" delegate claude "task")
+err=$("$WT_SRC" wait --any --timeout 1000 2>&1 >/dev/null); rc=$?
+ok "--any: honours --timeout"    "$([ "$rc" != 0 ] && grep -q 'timed out' <<<"$err" && echo 1 || echo 0)"
+err=$("$WT_SRC" wait --any --timeout abc 2>&1 >/dev/null); rc=$?
+ok "--any: rejects bad timeout"  "$([ "$rc" != 0 ] && grep -q 'usage' <<<"$err" && echo 1 || echo 0)"
+err=$("$WT_SRC" wait --any bogus 2>&1 >/dev/null); rc=$?
+ok "--any: rejects stray args"   "$([ "$rc" != 0 ] && grep -q 'usage' <<<"$err" && echo 1 || echo 0)"
+
 printf '\nTOTAL passed=%d failed=%d\n' "$pass" "$fail"
 [ "$fail" = 0 ]

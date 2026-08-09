@@ -29,6 +29,8 @@ wt — walkietalkie for Herdr coding agents
   wt wait <id> [--timeout ms]                          wait for the worker to settle, print result file
                                                        settled with no result: salvages its terminal there,
                                                        marks it salvaged, exits non-zero, keeps the tab open
+  wt wait --any [--timeout ms]                         wait for whichever delegation lands first; prints
+                                                       "<id> landed" on stderr, the result on stdout
   wt result <id>                                       print result file
   wt answer <name> "<text>"                            reply to a blocked worker
   wt cancel <id>                                       interrupt a worker (sends esc), mark delegation cancelled
@@ -70,6 +72,11 @@ result_path() { # id
   local wtp
   wtp=$(deleg_get "$1" | jq -r '.worktree // empty' 2>/dev/null || true)
   if [ -n "$wtp" ]; then echo "$wtp/.wt/results/$1.md"; else echo "$RESULTS/$1.md"; fi
+}
+deleg_state() { # worker name -> agent_status, or "gone" if herdr has lost it
+  local st
+  st=$(herdr agent get "$1" 2>/dev/null | jq -r '.result.agent.agent_status // empty' || true)
+  if [ -n "$st" ]; then echo "$st"; else echo gone; fi
 }
 deleg_set() { # id json
   local tmp; tmp=$(mktemp)
@@ -260,9 +267,7 @@ cmd_status() {
   [ -f "$DELEG" ] || die "no delegations yet"
   printf '%-6s %-14s %-10s %s\n' ID AGENT STATE RESULT
   jq -r 'to_entries[] | "\(.key)\t\(.value.name)\t\(.value.salvaged // false)"' "$DELEG" | while IFS=$'\t' read -r id name sal; do
-    local st="gone"
-    st=$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.agent_status // empty' || true)
-    [ -n "$st" ] || st="gone"
+    local st; st=$(deleg_state "$name")
     # `salvaged` is a scraped transcript, not a result the worker wrote — worth
     # its own state here so it is never skimmed past as a success.
     local res="-"
@@ -284,9 +289,93 @@ cmd_peek() {
   herdr agent read "$name" --source recent-unwrapped --lines "$lines"
 }
 
+# Delegations not yet handed to the orchestrator: not cancelled, not already
+# delivered by an earlier wait. Deliberately not "has no result file" — a result
+# that landed while the previous one was being handled has a file but has never
+# been seen, and a watch set defined by file presence would skip it forever.
+outstanding_ids() {
+  jq -r 'to_entries[] | select(.value.cancelled != true and (.value.delivered != true)) | .key' "$DELEG"
+}
+
+# Hand a landed delegation to the caller. Shared by both forms of wait.
+wait_finish() { # id record
+  deleg_set "$1" "$(jq '.delivered=true' <<<"$2")"
+  cat "$(result_path "$1")"
+  if jq -e '.dispose == true' <<<"$2" >/dev/null; then cmd_release "$(jq -r '.name' <<<"$2")"; fi
+}
+
+# Wait for whichever outstanding delegation lands first. `herdr agent wait`
+# takes a single target, so there is nothing to multiplex against — poll the
+# mailbox instead, which has the side benefit of noticing a worker that writes
+# its result without ever changing state. The watch set is fixed at entry so a
+# result appearing removes an id from it rather than, as a recomputed set would,
+# hiding the very event being waited for.
+cmd_wait_any() {
+  local timeout_ms=""
+  if [ "${1:-}" = "--timeout" ]; then
+    timeout_ms="${2:-}"
+    case "$timeout_ms" in ''|*[!0-9]*) die "usage: wt wait --any [--timeout ms]";; esac
+  elif [ -n "${1:-}" ]; then
+    die "usage: wt wait --any [--timeout ms]"
+  fi
+  local watch; watch=$(outstanding_ids)
+  [ -n "$watch" ] || die "nothing outstanding — every delegation has been delivered or cancelled"
+  local start; start=$(date +%s)
+  local tick=0 quiet=0 id d
+  while :; do
+    for id in $watch; do
+      if [ -f "$(result_path "$id")" ]; then
+        d=$(deleg_get "$id")
+        echo "wt: $id landed ($(jq -r '.name' <<<"$d"))" >&2
+        wait_finish "$id" "$d"
+        return 0
+      fi
+    done
+    if [ -n "$timeout_ms" ] && [ $(( ($(date +%s) - start) * 1000 )) -ge "$timeout_ms" ]; then
+      echo "wt: timed out after ${timeout_ms}ms — nothing landed" >&2
+      return 1
+    fi
+    # Liveness is a socket call per worker, so check it every fifth tick rather
+    # than every second. Nothing `working` twice running means no result is
+    # coming: report what each worker is actually doing instead of hanging, and
+    # point at the single-id wait, which is the form that can salvage.
+    tick=$((tick+1))
+    if [ $((tick % 5)) = 0 ]; then
+      local working=0 st name
+      for id in $watch; do
+        st=$(deleg_state "$(jq -r --arg i "$id" '.[$i].name' "$DELEG")")
+        if [ "$st" = working ]; then working=1; fi
+      done
+      if [ "$working" = 1 ]; then
+        quiet=0
+      else
+        quiet=$((quiet+1))
+        if [ "$quiet" -ge 2 ]; then
+          {
+            echo "wt: nothing landed and no worker is working —"
+            for id in $watch; do
+              name=$(jq -r --arg i "$id" '.[$i].name' "$DELEG")
+              printf '  %-6s %-14s %s\n' "$id" "$name" "$(deleg_state "$name")"
+            done
+            echo "wt: blocked? wt answer <name> \"...\". otherwise wt wait <id> salvages what it did."
+          } >&2
+          return 1
+        fi
+      fi
+    fi
+    sleep 1
+  done
+}
+
 cmd_wait() {
+  if [ "${1:-}" = "--any" ]; then
+    shift
+    local rc=0
+    cmd_wait_any "$@" || rc=$?
+    return "$rc"
+  fi
   local id="${1:-}"; shift || true
-  [ -n "$id" ] || die "usage: wt wait <id> [--timeout ms]"
+  [ -n "$id" ] || die "usage: wt wait <id|--any> [--timeout ms]"
   local timeout_args=()
   if [ "${1:-}" = "--timeout" ]; then
     [ -n "${2:-}" ] || die "usage: wt wait <id> [--timeout ms]"
@@ -305,8 +394,7 @@ cmd_wait() {
     [ -f "$rp" ] || sleep 1
   done
   if [ -f "$rp" ]; then
-    cat "$rp"
-    if jq -e '.dispose == true' <<<"$d" >/dev/null; then cmd_release "$name"; fi
+    wait_finish "$id" "$d"
   else
     # The worker settled without writing a result — but it may well have done
     # the work and just narrated it. That evidence lives in its terminal and
@@ -322,7 +410,7 @@ cmd_wait() {
         printf '     terminal, not something it wrote for you. Evidence, not deliverable. -->\n\n'
         printf '%s\n' "$salvage"
       } > "$rp"
-      deleg_set "$id" "$(jq '.salvaged=true' <<<"$d")"
+      deleg_set "$id" "$(jq '.salvaged=true | .delivered=true' <<<"$d")"
       echo "wt: $id settled with no result — salvaged its transcript to $rp (tab left open: wt peek $name)" >&2
       cat "$rp"
       return 1
@@ -406,7 +494,7 @@ cmd_release() {
 
 # ---------- integration installer (herdr-style) ----------
 
-WT_INTEGRATION_VERSION=5
+WT_INTEGRATION_VERSION=6
 CLAUDE_SKILL_DIR="$HOME/.claude/skills/wt"
 OPENCODE_MEMORY="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
 AGY_MEMORY="$HOME/.gemini/GEMINI.md"
@@ -442,6 +530,16 @@ agents in this Herdr session and check on them, token-efficiently:
   wrote for you — read it to decide what went wrong, then usually re-delegate.
   The tab is left open in that case, even under `--dispose`, so you can `wt
   peek` it.
+- `wt wait --any [--timeout ms]` — wait for whichever outstanding delegation
+  lands first; it names the id on stderr and prints its result on stdout. Use
+  this after fanning work out to several workers: loop on it until it says
+  nothing is outstanding, handling each result as it arrives instead of
+  blocking on one id while others sit finished. A delegation counts as
+  outstanding until a wait has handed it to you, so nothing that landed while
+  you were reading the last one gets skipped. It stops early, listing each
+  worker and its state, if none of them is working any more — a `blocked` one
+  needs `wt answer`, and anything else is a job for `wt wait <id>`, the form
+  that salvages.
 - `wt result <id>` — print a result already produced.
 - `wt answer <name> "<text>"` — reply to a worker shown as `blocked`
   (peek first to see its question).
