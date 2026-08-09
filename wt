@@ -218,10 +218,25 @@ cmd_delegate() {
   deleg_set "$id" "$(jq -n --arg name "$name" --arg kind "$reuse_key" --arg model "$model" --arg pane "$pane" --arg tab "${tab:-}" --arg wtp "$wt_path" --arg wtws "$wt_ws" --argjson d "$dispose" \
     '{name:$name, kind:$kind, model:$model, pane:$pane, tab:$tab, worktree:$wtp, worktree_ws:$wtws, dispose:$d, created_by_wt:($pane != "")}')"
 
+  # A finished worker is invisible until someone looks, and an orchestrator that
+  # moved on never looks again. Ask the worker to poke the pane that delegated —
+  # the current pane, not session.json's, which records whoever ran wt first and
+  # goes stale the moment a second pane delegates. Only if that pane is itself an
+  # agent: `agent prompt` is for agents, and a human at a shell should not have
+  # this typed at them. Best effort — the ping never replaces the result file,
+  # and a worker that won't shell out simply skips it.
+  # The ping replaces the closing "then stop" rather than sitting before it, so
+  # the command is the last thing in the prompt — trailing prose after a quoted
+  # shell command tends to get pasted into it.
+  local ending="then stop."
+  if [ -n "${HERDR_PANE_ID:-}" ] && herdr agent get "$HERDR_PANE_ID" >/dev/null 2>&1; then
+    # `wt result` resolves worktree mailboxes; a bare path would be wrong there.
+    ending="then run exactly this, and stop: herdr agent prompt $HERDR_PANE_ID \"wt: $id finished — run: wt result $id\""
+  fi
   # Freshly started agents can drop the first prompt; verify it took and retry.
   # Relative to the worker's cwd (repo root, or its worktree) so the mailbox
   # never looks like an external directory to the agent.
-  local bootstrap="Read .wt/tasks/$id.md, do the task, write your full result to .wt/results/$id.md, then stop."
+  local bootstrap="Read .wt/tasks/$id.md, do the task, write your full result to .wt/results/$id.md, $ending"
   local attempt
   for attempt in 1 2 3; do
     herdr agent prompt "$name" "$bootstrap" >/dev/null 2>&1 || true
@@ -362,7 +377,7 @@ cmd_release() {
 
 # ---------- integration installer (herdr-style) ----------
 
-WT_INTEGRATION_VERSION=3
+WT_INTEGRATION_VERSION=4
 CLAUDE_SKILL_DIR="$HOME/.claude/skills/wt"
 OPENCODE_MEMORY="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
 AGY_MEMORY="$HOME/.gemini/GEMINI.md"
@@ -398,6 +413,14 @@ agents in this Herdr session and check on them, token-efficiently:
 - `wt cancel <id>` — interrupt a runaway worker.
 - `wt release <name>` — close a worker tab wt created.
 - `wt clean` — prune records of finished, released workers.
+
+Do not end your turn while a delegation is unsettled: either `wt wait` it now,
+or say plainly that you are parking it and why. Nothing wakes an idle
+orchestrator on its own — the result just sits in `.wt/` unread. A finished
+worker does try to prompt you (`wt: t3 finished — run: wt result t3`); treat
+that as a courtesy, not a guarantee, and run `wt status` at the start of any
+turn with work outstanding. A worker shown as `gone` with no result finished
+without writing one and its transcript went with its tab — re-delegate it.
 
 Read only the result file, not the worker's transcript, unless debugging.
 Worktree workers commit on their own branch; merge or discard it afterwards.

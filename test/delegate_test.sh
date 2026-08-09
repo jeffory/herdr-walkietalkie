@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Verifies `wt delegate --model`: what reaches `herdr agent start`, how it
-# merges with a tier's own model, and how it affects worker reuse.
+# Verifies `wt delegate`: what reaches `herdr agent start`, how `--model` merges
+# with a tier's own model, how it affects worker reuse, and what the worker is
+# told to do when it finishes.
 # Runs wt against a stubbed `herdr` in a sandboxed repo — no Herdr needed.
 set -uo pipefail
 
@@ -52,6 +53,10 @@ sandbox() {
 }
 starts() { grep '^agent start' "$HERDR_LOG"; }          # every agent start
 last_start() { starts | tail -1 > "$ROOT/last"; echo "$ROOT/last"; }
+# Bootstrap prompts wt sends to workers. A ping instruction shows up here as the
+# literal text `herdr agent prompt ...` inside one, distinct from the log's own
+# `agent prompt` lines.
+prompts() { grep '^agent prompt' "$HERDR_LOG" > "$ROOT/prompts"; echo "$ROOT/prompts"; }
 
 # 1. bare kind + --model
 sandbox
@@ -134,6 +139,24 @@ err=$("$WT_SRC" delegate claude "task" --model 2>&1 >/dev/null); rc=$?
 ok "--model with no value fails" "$([ "$rc" != 0 ] && grep -q 'needs a value' <<<"$err" && echo 1 || echo 0)"
 err=$("$WT_SRC" delegate claude "task" --bogus 2>&1 >/dev/null); rc=$?
 ok "unknown option still fails"  "$([ "$rc" != 0 ] && grep -q 'unknown option' <<<"$err" && echo 1 || echo 0)"
+
+# 12. completion ping: the worker is told to poke the pane that delegated
+sandbox
+echo p0 >> "$HERDR_LIVE"          # the delegating pane is itself an agent
+id=$("$WT_SRC" delegate claude "task")
+l=$(prompts)
+ok "ping: targets the delegating pane" "$(has "$l" 'herdr agent prompt p0')"
+ok "ping: names the delegation"        "$(has "$l" "wt: $id finished")"
+ok "ping: routes via wt result"        "$(has "$l" "run: wt result $id")"
+ok "ping: result file still required"  "$(has "$l" ".wt/results/$id.md")"
+
+# 13. a delegating pane that is no agent gets no ping — `agent prompt` is for
+# agents, and a human at a shell must not have this typed at them.
+sandbox
+id=$("$WT_SRC" delegate claude "task")
+l=$(prompts)
+ok "no ping when pane is not an agent" "$(hasnt "$l" 'herdr agent prompt')"
+ok "bootstrap intact without a ping"   "$(has "$l" "Read .wt/tasks/$id.md")"
 
 printf '\nTOTAL passed=%d failed=%d\n' "$pass" "$fail"
 [ "$fail" = 0 ]

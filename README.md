@@ -84,6 +84,21 @@ different model gets its own worker instead of reusing a mismatched one. A
 worker that is already running cannot change model, so `--model` alongside an
 explicit `--name` that resolves to a live worker is ignored, with a warning.
 
+## Knowing when a worker is done
+
+Nothing wakes an idle orchestrator, so a worker that finishes after the
+orchestrator's turn ended is invisible — the result just sits in `.wt/results/`.
+Two things push against that. `wt delegate` tells the worker to finish by
+running `herdr agent prompt <your pane> "wt: t3 finished — run: wt result t3"`,
+which prompts the delegating pane directly; it is skipped when that pane is not
+itself an agent, so a human at a shell never gets it typed at them. And the
+instruction block tells orchestrators not to end a turn with a delegation
+unsettled, and to run `wt status` at the start of any turn with work
+outstanding. The ping is best effort — a worker that won't shell out just skips
+it — so `wt wait` and `wt status` remain the reliable path. A worker shown as
+`gone` with no result finished without writing one; its transcript went with
+its tab, so re-delegate.
+
 ## Example
 
 You rarely run `wt` yourself - your agents do. With the integrations
