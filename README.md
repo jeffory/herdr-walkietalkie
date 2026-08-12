@@ -90,9 +90,15 @@ explicit `--name` that resolves to a live worker is ignored, with a warning.
 Nothing wakes an idle orchestrator, so a worker that finishes after the
 orchestrator's turn ended is invisible — the result just sits in `.wt/results/`.
 Two things push against that. `wt delegate` tells the worker to finish by
-running `herdr agent prompt <your pane> "wt: t3 finished — run: wt result t3"`,
-which prompts the delegating pane directly; it is skipped when that pane is not
-itself an agent, so a human at a shell never gets it typed at them. And the
+running `herdr agent prompt <your pane> "wt: t3 finished — run: wt result t3"
+&& sleep 1 && herdr agent send-keys <your pane> enter`, which prompts the
+delegating pane directly; it is skipped when that pane is not itself an agent,
+so a human at a shell never gets it typed at them. The trailing Enter is not
+belt-and-braces: `herdr agent prompt` often types the text into the target and
+never submits it, leaving the message in an input box where it looks delivered
+but isn't. `wt answer` presses Enter for the same reason, so an answer can't
+sit unsent in a blocked worker's prompt. If you drive `herdr agent prompt`
+yourself, do the same. And the
 instruction block tells orchestrators not to end a turn with a delegation
 unsettled, and to run `wt status` at the start of any turn with work
 outstanding. The ping is best effort — a worker that won't shell out just skips

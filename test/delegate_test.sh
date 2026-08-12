@@ -153,6 +153,9 @@ ok "ping: targets the delegating pane" "$(has "$l" 'herdr agent prompt p0')"
 ok "ping: names the delegation"        "$(has "$l" "wt: $id finished")"
 ok "ping: routes via wt result"        "$(has "$l" "run: wt result $id")"
 ok "ping: result file still required"  "$(has "$l" ".wt/results/$id.md")"
+# `agent prompt` often types without submitting, so the ping must press Enter.
+ok "ping: presses enter after"         "$(has "$l" 'herdr agent send-keys p0 enter')"
+ok "ping: settles before enter"        "$(has "$l" 'sleep 1 && herdr agent send-keys')"
 
 # 13. a delegating pane that is no agent gets no ping — `agent prompt` is for
 # agents, and a human at a shell must not have this typed at them.
@@ -232,6 +235,14 @@ err=$("$WT_SRC" wait --any --timeout abc 2>&1 >/dev/null); rc=$?
 ok "--any: rejects bad timeout"  "$([ "$rc" != 0 ] && grep -q 'usage' <<<"$err" && echo 1 || echo 0)"
 err=$("$WT_SRC" wait --any bogus 2>&1 >/dev/null); rc=$?
 ok "--any: rejects stray args"   "$([ "$rc" != 0 ] && grep -q 'usage' <<<"$err" && echo 1 || echo 0)"
+
+# 21. wt answer submits too — an answer left in a blocked worker's input box
+# keeps it blocked forever, which is the same stall as the ping.
+sandbox
+"$WT_SRC" delegate claude "task" >/dev/null
+"$WT_SRC" answer claude "yes, use sqlite" >/dev/null
+ok "answer: sends the text"   "$(has "$HERDR_LOG" 'agent prompt claude yes, use sqlite')"
+ok "answer: presses enter"    "$(has "$HERDR_LOG" 'agent send-keys claude enter')"
 
 printf '\nTOTAL passed=%d failed=%d\n' "$pass" "$fail"
 [ "$fail" = 0 ]

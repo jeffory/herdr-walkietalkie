@@ -240,7 +240,11 @@ cmd_delegate() {
   local ending="then stop."
   if [ -n "${HERDR_PANE_ID:-}" ] && herdr agent get "$HERDR_PANE_ID" >/dev/null 2>&1; then
     # `wt result` resolves worktree mailboxes; a bare path would be wrong there.
-    ending="then run exactly this, and stop: herdr agent prompt $HERDR_PANE_ID \"wt: $id finished — run: wt result $id\""
+    # The send-keys is not belt-and-braces: `agent prompt` frequently types the
+    # text into the target and never submits it, leaving the message sitting in
+    # an input box where nobody sees it. The sleep is so the Enter cannot land
+    # mid-type and submit half a line.
+    ending="then run exactly this, and stop: herdr agent prompt $HERDR_PANE_ID \"wt: $id finished — run: wt result $id\" && sleep 1 && herdr agent send-keys $HERDR_PANE_ID enter"
   fi
   # Freshly started agents can drop the first prompt; verify it took and retry.
   # Relative to the worker's cwd (repo root, or its worktree) so the mailbox
@@ -433,6 +437,11 @@ cmd_answer() {
   local name="${1:-}" text="${2:-}"
   [ -n "$name" ] && [ -n "$text" ] || die "usage: wt answer <name> \"<text>\""
   herdr agent prompt "$name" "$text" >/dev/null
+  # Same stall as the completion ping in the other direction: prompt often types
+  # without submitting, and an answer left in the worker's input box keeps it
+  # blocked forever. Sleep first so Enter cannot submit a half-typed line.
+  sleep 1
+  herdr agent send-keys "$name" enter >/dev/null 2>&1 || true
   echo "answered $name"
 }
 
@@ -494,7 +503,7 @@ cmd_release() {
 
 # ---------- integration installer (herdr-style) ----------
 
-WT_INTEGRATION_VERSION=6
+WT_INTEGRATION_VERSION=7
 CLAUDE_SKILL_DIR="$HOME/.claude/skills/wt"
 OPENCODE_MEMORY="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
 AGY_MEMORY="$HOME/.gemini/GEMINI.md"
@@ -556,6 +565,12 @@ turn with work outstanding. A worker shown as `gone` with no result finished
 without writing one and its transcript went with its tab — re-delegate it. That
 is what `wt wait` salvaging protects against, so prefer waiting to polling when
 you can afford to block.
+
+If you ever call `herdr agent prompt` yourself, always follow it with
+`sleep 1 && herdr agent send-keys <target> enter`. It often types the text into
+the target and never submits it, and a message left sitting in an input box is
+worse than one never sent — it looks delivered. `wt answer` and the workers'
+completion ping already do this.
 
 Read only the result file, not the worker's transcript, unless debugging.
 Worktree workers commit on their own branch; merge or discard it afterwards.
