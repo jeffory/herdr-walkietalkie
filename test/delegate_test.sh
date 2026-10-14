@@ -49,6 +49,7 @@ sandbox() {
   git -C "$ROOT/repo" init -q
   export HOME="$ROOT/home" XDG_CONFIG_HOME="$ROOT/home/.config"
   export HERDR_ENV=1 HERDR_WORKSPACE_ID=ws1 HERDR_PANE_ID=p0
+  export WT_SUBMIT_DELAY=0
   export PATH="$BIN:/usr/bin:/bin"
   unset HERDR_PLUGIN_ROOT WT_BIN_DIR WT_LINK HERDR_BIN_PATH HERDR_READ
   export HERDR_LOG="$ROOT/repo/herdr.log" HERDR_LIVE="$ROOT/repo/live"

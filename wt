@@ -13,11 +13,20 @@ TASKS="$WT_DIR/tasks"
 RESULTS="$WT_DIR/results"
 DELEG="$WT_DIR/delegations.json"
 SESSION="$WT_DIR/session.json"
+# Pause between typing a prompt and pressing Enter, so Enter cannot land
+# mid-type and submit half a line. Tunable because the right value depends on
+# the agent's TUI, and so test suites need not pay it on every delegation.
+WT_SUBMIT_DELAY="${WT_SUBMIT_DELAY:-1}"
 
 die() { echo "wt: $*" >&2; exit 1; }
 
-usage() {
-  cat <<'EOF'
+usage() { # rc
+  # Help that was asked for is output; help forced by a bad command is a
+  # diagnostic. wt's callers are agents capturing stdout, and a mistyped verb
+  # whose help text lands there gets read as the result.
+  local rc="${1:-0}" fd=1
+  [ "$rc" = 0 ] || fd=2
+  cat >&"$fd" <<'EOF'
 wt — walkietalkie for Herdr coding agents
 
   wt delegate <tier|kind> "<task>" [--model m] [--name x] [--dispose] [--worktree]
@@ -36,6 +45,7 @@ wt — walkietalkie for Herdr coding agents
   wt cancel <id>                                       interrupt a worker (sends esc), mark delegation cancelled
   wt release <name>                                    close a worker tab wt created
   wt clean                                             prune records/files of delegations whose worker is gone
+                                                       keeps any whose result has not been read yet
 
   wt install [claude|opencode|agy|all]                 install wt + instruction blocks into agents' global memory
                                                        wt goes next to your herdr binary (so it is on PATH);
@@ -45,7 +55,7 @@ wt — walkietalkie for Herdr coding agents
 
 Session verbs require HERDR_ENV=1 (run inside a Herdr-managed pane).
 EOF
-  exit "${1:-0}"
+  exit "$rc"
 }
 
 [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ] && usage 0
@@ -78,9 +88,40 @@ deleg_state() { # worker name -> agent_status, or "gone" if herdr has lost it
   st=$(herdr agent get "$1" 2>/dev/null | jq -r '.result.agent.agent_status // empty' || true)
   if [ -n "$st" ]; then echo "$st"; else echo gone; fi
 }
+# Serialize read-modify-write of the delegation record. new_id claims ids with
+# O_EXCL precisely because delegates do run concurrently; the record write has
+# to be as careful or the loser's entry is silently dropped, orphaning a worker
+# that status, wait and clean can then never see. mkdir is the portable atomic
+# primitive here — flock is absent on macOS, which this ships for.
+LOCK="$WT_DIR/.lock"
+deleg_lock() {
+  local waited=0
+  until mkdir "$LOCK" 2>/dev/null; do
+    waited=$((waited+1))
+    # Every critical section is a single jq, so anything holding this long is a
+    # crashed delegate rather than a slow one. Breaking a stale lock beats
+    # wedging the mailbox until someone notices.
+    [ "$waited" -lt 50 ] || { rm -rf "$LOCK" 2>/dev/null || true; waited=0; }
+    sleep 0.1
+  done
+}
+deleg_unlock() { rmdir "$LOCK" 2>/dev/null || true; }
+
+# Stage the temp file inside $WT_DIR, not $TMPDIR: across filesystems mv is
+# copy-then-unlink rather than an atomic rename, and status and wait --any poll
+# this file every second — they must never catch it half written.
+deleg_update() { # jq-args... filter
+  local tmp rc=0
+  deleg_lock
+  tmp=$(mktemp "$WT_DIR/.deleg.XXXXXX")
+  jq "$@" "$DELEG" > "$tmp" && mv -f "$tmp" "$DELEG" || rc=$?
+  rm -f "$tmp" 2>/dev/null || true
+  deleg_unlock
+  [ "$rc" = 0 ] || die "could not update $DELEG"
+}
+
 deleg_set() { # id json
-  local tmp; tmp=$(mktemp)
-  jq --arg id "$1" --argjson v "$2" '.[$id]=$v' "$DELEG" > "$tmp" && mv "$tmp" "$DELEG"
+  deleg_update --arg id "$1" --argjson v "$2" '.[$id]=$v'
 }
 
 # Atomically claim the next free task id (noclobber write beats a stat-then-write
@@ -103,9 +144,12 @@ unique_name() {
 # Model is part of the identity: a worker running opus is not a substitute for
 # one asked for as sonnet. Records written before --model existed carry no
 # .model, so they only ever satisfy a request that names no model either.
+# Worktree workers are excluded outright: their cwd is the worktree, so a task
+# written to the main mailbox is somewhere they will never look, and the
+# delegation could never land.
 find_reusable() {
   local kind="$1" model="${2:-}"
-  jq -r --arg k "$kind" --arg m "$model" 'to_entries[] | select(.value.kind==$k and (.value.model // "")==$m and .value.dispose==false and (.value.cancelled != true)) | .value.name' "$DELEG" | sort -u | while read -r name; do
+  jq -r --arg k "$kind" --arg m "$model" 'to_entries[] | select(.value.kind==$k and (.value.model // "")==$m and .value.dispose==false and (.value.cancelled != true) and ((.value.worktree // "") == "")) | .value.name' "$DELEG" | sort -u | while read -r name; do
     [ -n "$name" ] || continue
     local st
     st=$(herdr agent get "$name" 2>/dev/null | jq -r '.result.agent.agent_status // empty' || true)
@@ -130,6 +174,22 @@ resolve_tier() {
   return 1
 }
 
+# `herdr agent prompt` frequently types the text into the target without
+# submitting it, leaving the message in an input box where it looks delivered
+# but never arrives — worse than one never sent. Every prompt gets an Enter;
+# the sleep keeps Enter from landing mid-type and submitting half a line.
+# One helper rather than the policy restated at each call site, which is how
+# the bootstrap came to be the one prompt in the tool that never pressed it.
+# Returns the prompt's own status, so a caller can tell a missing worker from
+# a delivered message.
+prompt_and_submit() { # name text
+  local rc=0
+  herdr agent prompt "$1" "$2" >/dev/null || rc=$?
+  [ "$rc" = 0 ] || return "$rc"
+  [ "$WT_SUBMIT_DELAY" = 0 ] || sleep "$WT_SUBMIT_DELAY"
+  herdr agent send-keys "$1" enter >/dev/null 2>&1 || true
+}
+
 cmd_delegate() {
   local kind="${1:-}"; shift || true
   local task="${1:-}"; shift || true
@@ -138,7 +198,7 @@ cmd_delegate() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --model) [ $# -ge 2 ] || die "--model needs a value"; model="$2"; shift 2;;
-      --name) name="$2"; shift 2;;
+      --name) [ $# -ge 2 ] || die "--name needs a value"; name="$2"; shift 2;;
       --dispose) dispose=true; shift;;
       --worktree) worktree=true; shift;;
       *) die "unknown option: $1";;
@@ -182,6 +242,11 @@ cmd_delegate() {
     reused=true
   else
     [ -n "$name" ] || name=$(unique_name "$reuse_key")
+    # Checked before the worktree is created, so a missing workspace cannot
+    # leave a stray one behind. `:?` at the point of use aborted with a raw
+    # bash message instead of wt's own.
+    [ -n "${HERDR_WORKSPACE_ID:-}" ] \
+      || die "HERDR_WORKSPACE_ID is not set — wt delegate needs a Herdr workspace"
     local worker_cwd="$WT_ROOT"
     if [ "$worktree" = true ]; then
       local wtc
@@ -197,7 +262,7 @@ cmd_delegate() {
       cp "$TASKS/$id.md" "$wt_path/.wt/tasks/$id.md"
     fi
     local created tab
-    created=$(herdr tab create --workspace "${HERDR_WORKSPACE_ID:?}" --cwd "$worker_cwd" --label "$name" --no-focus)
+    created=$(herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "$worker_cwd" --label "$name" --no-focus)
     pane=$(jq -r '.result.root_pane.pane_id' <<<"$created")
     tab=$(jq -r '.result.tab.tab_id' <<<"$created")
     [ -n "$pane" ] && [ "$pane" != null ] || die "tab create failed: $created"
@@ -252,7 +317,7 @@ cmd_delegate() {
   local bootstrap="Read .wt/tasks/$id.md, do the task, write your full result to .wt/results/$id.md, $ending"
   local attempt
   for attempt in 1 2 3; do
-    herdr agent prompt "$name" "$bootstrap" >/dev/null 2>&1 || true
+    prompt_and_submit "$name" "$bootstrap" 2>/dev/null || true
     local i
     for i in 1 2 3 4 5 6; do
       sleep 1
@@ -391,10 +456,16 @@ cmd_wait() {
   # A reused keep-alive worker may settle between queued tasks, so one agent-wait
   # is not proof THIS delegation finished — re-wait while the result is missing.
   # (${arr[@]+...} keeps empty-array expansion safe under set -u on bash 3.2.)
-  local waits=0
+  # agent wait returns non-zero when the timeout expires or the agent is
+  # already gone — precisely when the salvage path below is what the caller
+  # needs. As a bare command its failure aborted wt under `set -e`, so that
+  # branch could never run. It also ends the loop rather than restarting it:
+  # a --timeout is the caller's whole budget, not a per-attempt allowance.
+  local waits=0 wrc=0
   while [ ! -f "$rp" ] && [ "$waits" -lt 5 ]; do
-    herdr agent wait "$name" ${timeout_args[@]+"${timeout_args[@]}"} >/dev/null
+    herdr agent wait "$name" ${timeout_args[@]+"${timeout_args[@]}"} >/dev/null || wrc=$?
     waits=$((waits+1))
+    [ "$wrc" = 0 ] || break
     [ -f "$rp" ] || sleep 1
   done
   if [ -f "$rp" ]; then
@@ -436,12 +507,7 @@ cmd_result() {
 cmd_answer() {
   local name="${1:-}" text="${2:-}"
   [ -n "$name" ] && [ -n "$text" ] || die "usage: wt answer <name> \"<text>\""
-  herdr agent prompt "$name" "$text" >/dev/null
-  # Same stall as the completion ping in the other direction: prompt often types
-  # without submitting, and an answer left in the worker's input box keeps it
-  # blocked forever. Sleep first so Enter cannot submit a half-typed line.
-  sleep 1
-  herdr agent send-keys "$name" enter >/dev/null 2>&1 || true
+  prompt_and_submit "$name" "$text" || die "could not prompt $name"
   echo "answered $name"
 }
 
@@ -458,9 +524,23 @@ cmd_cancel() {
 
 cmd_clean() {
   [ -f "$DELEG" ] || { echo "nothing to clean"; return 0; }
-  local id name wtp wtws removed=0
-  while IFS=$'\t' read -r id name wtp wtws; do
+  local id name wtp wtws delivered removed=0 kept=0
+  # Unit separator, not tab: tab is IFS whitespace, so `read` collapses the run
+  # of delimiters left by a non-worktree delegation's two empty fields and every
+  # later value lands one column early.
+  while IFS=$'\x1f' read -r id name wtp wtws delivered; do
     if ! herdr agent get "$name" >/dev/null 2>&1; then
+      # Cleaning is tidying, and tidying must not eat work nobody has read.
+      # `wt release` is what makes a worker gone, and README documents
+      # `release && clean` as the ordinary wind-down — so without this the
+      # documented flow destroys any result the orchestrator had not yet
+      # collected. The record stays too, or result_path can no longer resolve
+      # a worktree mailbox for `wt result`.
+      if [ "$delivered" != true ] && [ -f "$(result_path "$id")" ]; then
+        echo "kept $id: result never read — wt result $id" >&2
+        kept=$((kept+1))
+        continue
+      fi
       rm -f "$TASKS/$id.md" "$(result_path "$id")"
       if [ -n "$wtp" ] && [ -d "$wtp" ]; then
         # Remove the delegation's worktree; non-forced, so uncommitted work blocks
@@ -473,12 +553,12 @@ cmd_clean() {
             || echo "left worktree in place (uncommitted changes?): $wtp" >&2
         fi
       fi
-      local tmp; tmp=$(mktemp)
-      jq --arg id "$id" 'del(.[$id])' "$DELEG" > "$tmp" && mv "$tmp" "$DELEG"
+      deleg_update --arg id "$id" 'del(.[$id])'
       removed=$((removed+1))
     fi
-  done < <(jq -r 'to_entries[] | "\(.key)\t\(.value.name)\t\(.value.worktree // "")\t\(.value.worktree_ws // "")"' "$DELEG")
+  done < <(jq -r 'to_entries[] | [.key, .value.name, (.value.worktree // ""), (.value.worktree_ws // ""), (.value.delivered // false | tostring)] | join("\u001f")' "$DELEG")
   echo "cleaned $removed delegation(s)"
+  [ "$kept" = 0 ] || echo "kept $kept with a result nobody has read"
 }
 
 cmd_release() {
