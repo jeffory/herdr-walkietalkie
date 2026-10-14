@@ -524,7 +524,7 @@ cmd_cancel() {
 
 cmd_clean() {
   [ -f "$DELEG" ] || { echo "nothing to clean"; return 0; }
-  local id name wtp wtws delivered removed=0 kept=0
+  local id name wtp wtws delivered removed=0 kept=0 left=0
   # Unit separator, not tab: tab is IFS whitespace, so `read` collapses the run
   # of delimiters left by a non-worktree delegation's two empty fields and every
   # later value lands one column early.
@@ -542,16 +542,11 @@ cmd_clean() {
         continue
       fi
       rm -f "$TASKS/$id.md" "$(result_path "$id")"
-      if [ -n "$wtp" ] && [ -d "$wtp" ]; then
-        # Remove the delegation's worktree; non-forced, so uncommitted work blocks
-        # removal and the worktree is left for the user to inspect.
-        if [ -n "$wtws" ]; then
-          herdr worktree remove --workspace "$wtws" >/dev/null 2>&1 || true
-        fi
-        if [ -d "$wtp" ]; then
-          git -C "$WT_ROOT" worktree remove "$wtp" >/dev/null 2>&1 \
-            || echo "left worktree in place (uncommitted changes?): $wtp" >&2
-        fi
+      if [ -n "$wtp" ] && ! remove_worktree "$wtp" "$wtws"; then
+        # The record stays: it's the only thing that knows herdr's workspace,
+        # so a later clean can close it once the worktree is gone.
+        left=$((left+1))
+        continue
       fi
       deleg_update --arg id "$id" 'del(.[$id])'
       removed=$((removed+1))
@@ -559,6 +554,30 @@ cmd_clean() {
   done < <(jq -r 'to_entries[] | [.key, .value.name, (.value.worktree // ""), (.value.worktree_ws // ""), (.value.delivered // false | tostring)] | join("\u001f")' "$DELEG")
   echo "cleaned $removed delegation(s)"
   [ "$kept" = 0 ] || echo "kept $kept with a result nobody has read"
+  [ "$left" = 0 ] || echo "left $left worktree(s) in place — wt clean again once they're removed"
+}
+
+# Removes a delegation's worktree and herdr's workspace on it. Non-forced, so
+# uncommitted work blocks it and the worktree stays for the user to inspect;
+# fails then. A worktree already gone — removed by hand with git, say — still
+# has its workspace closed: herdr keeps one open on a deleted worktree forever.
+remove_worktree() { # path workspace
+  local wtp=$1 wtws=$2 why=""
+  if [ -d "$wtp" ] && [ -n "$wtws" ]; then
+    why=$(herdr worktree remove --workspace "$wtws" 2>&1 >/dev/null) || true
+  fi
+  if [ -d "$wtp" ] && ! git -C "$WT_ROOT" worktree remove "$wtp" >/dev/null 2>&1; then
+    echo "left worktree in place: $wtp${why:+ (herdr: $why)}" >&2
+    if [ -n "$wtws" ]; then
+      echo "  once it's safe to drop: herdr worktree remove --workspace $wtws --force" >&2
+    else
+      echo "  once it's safe to drop: git worktree remove --force $wtp" >&2
+    fi
+    return 1
+  fi
+  if [ -n "$wtws" ] && herdr workspace get "$wtws" >/dev/null 2>&1; then
+    herdr workspace close "$wtws" >/dev/null 2>&1 || true
+  fi
 }
 
 cmd_release() {
@@ -583,7 +602,7 @@ cmd_release() {
 
 # ---------- integration installer (herdr-style) ----------
 
-WT_INTEGRATION_VERSION=7
+WT_INTEGRATION_VERSION=8
 CLAUDE_SKILL_DIR="$HOME/.claude/skills/wt"
 OPENCODE_MEMORY="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md"
 AGY_MEMORY="$HOME/.gemini/GEMINI.md"
@@ -653,7 +672,11 @@ worse than one never sent — it looks delivered. `wt answer` and the workers'
 completion ping already do this.
 
 Read only the result file, not the worker's transcript, unless debugging.
-Worktree workers commit on their own branch; merge or discard it afterwards.
+Worktree workers commit on their own branch; merge or discard it afterwards,
+then `wt release <name> && wt clean`: clean removes the worktree and herdr's
+workspace on it. If it leaves a worktree in place and nothing in it is needed,
+drop it with the `herdr worktree remove --workspace <id> --force` it prints —
+not `git worktree remove`, which leaves herdr's workspace open for good.
 EOF
 }
 
