@@ -174,6 +174,34 @@ resolve_tier() {
   return 1
 }
 
+# OpenCode 2.x: --model/-m/--agent are refused by its TUI, so wt makes the
+# session itself (`opencode api --standalone session.create`) and opens it with
+# `--standalone -s <id>`. Every v2 launch is --standalone: a private server per
+# worker, never a shared background one.
+opencode_major() {
+  opencode --version 2>/dev/null | grep -oE '[0-9]+' | head -1 || true
+}
+is_opencode_v2() { [ "$(opencode_major)" -ge 2 ] 2>/dev/null; }
+
+# Ready on 2.x (measured): the footer `ctrl+p commands` is up and the prompt
+# box's own line `<Agent> · <model>` has no `(unavailable)`. The footer alone
+# is a few hundred ms early, and Enter is refused until the model resolves.
+# The box line is among the screen's last lines (assistant replies repeat the
+# same words higher up). Gives up after WT_READY_TIMEOUT s and carries on: the
+# bootstrap's own landed-check retries.
+wait_opencode_ready() { # name
+  local name="$1" limit="${WT_READY_TIMEOUT:-90}" i screen
+  for ((i=0; i<limit; i++)); do
+    screen=$(herdr agent read "$name" --source recent-unwrapped --lines 40 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 8 || true)
+    if grep -qF 'ctrl+p commands' <<<"$screen" \
+       && grep -E '┃[[:space:]]+[^[:space:]]+ · ' <<<"$screen" | grep -qv '(unavailable)'; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "wt: $name's OpenCode TUI not ready after ${limit}s — prompting anyway" >&2
+}
+
 # `herdr agent prompt` frequently types the text into the target without
 # submitting it, leaving the message in an input box where it looks delivered
 # but never arrives — worse than one never sent. Every prompt gets an Enter;
@@ -214,10 +242,32 @@ cmd_delegate() {
     kind="${resolved_arr[0]}"
     agent_args=("${resolved_arr[@]:1}")
   fi
-  # An explicit --model replaces the tier's model rather than being appended, so
-  # the agent CLI never sees two of them. Only the long form is recognised: a
-  # tier written with a short -m keeps it and would end up with both.
-  if [ -n "$model" ]; then
+  # OpenCode 2.x takes its model and agent from the session, so they leave the
+  # launch args here and ride session.create's body later.
+  local oc2=false oc_model="" oc_agent="" oc_session=false
+  if [ "$kind" = opencode ] && is_opencode_v2; then
+    oc2=true
+    local rest=() a skip=""
+    for a in ${agent_args[@]+"${agent_args[@]}"}; do
+      case "$skip" in
+        model) oc_model="$a"; skip=""; continue;;
+        agent) oc_agent="$a"; skip=""; continue;;
+      esac
+      case "$a" in
+        --model|-m) skip=model;;
+        --model=*) oc_model="${a#--model=}";;
+        --agent) skip=agent;;
+        --agent=*) oc_agent="${a#--agent=}";;
+        -s|--session|-c|--continue|--session=*) oc_session=true; rest+=("$a");;
+        *) rest+=("$a");;
+      esac
+    done
+    agent_args=(${rest[@]+"${rest[@]}"})
+    [ -z "$model" ] || oc_model="$model"
+    if [ "$oc_session" = true ] && { [ -n "$oc_model" ] || [ -n "$oc_agent" ]; }; then
+      die "OpenCode 2 opens a typed session (-s/--session/-c/--continue) on the session's own model and agent, so --model/--agent can't be combined with it"
+    fi
+  elif [ -n "$model" ]; then
     local merged=() skip=0 a
     for a in ${agent_args[@]+"${agent_args[@]}"}; do
       if [ "$skip" = 1 ]; then skip=0; continue; fi
@@ -261,6 +311,23 @@ cmd_delegate() {
       printf '*\n' > "$wt_path/.wt/.gitignore"
       cp "$TASKS/$id.md" "$wt_path/.wt/tasks/$id.md"
     fi
+    if [ "$oc2" = true ] && [ "$oc_session" = false ]; then
+      local body out sid
+      body=$(jq -nc --arg dir "$worker_cwd" --arg m "$oc_model" --arg a "$oc_agent" '
+        {location:{directory:$dir}, agent:(if $a=="" then "build" else $a end)}
+        + (if $m=="" then {} else
+            ($m|split("#")) as $mv | ($mv[0]|index("/")) as $i
+            | {model:({providerID:$mv[0][:$i], id:$mv[0][$i+1:]}
+                + (if ($mv|length)>1 then {variant:$mv[1:]|join("#")} else {} end))}
+          end)')
+      # From /tmp: a one-shot server opened in a repo reads that repo's config.
+      if ! out=$(cd /tmp && opencode api --standalone session.create -d "$body" 2>/dev/null); then
+        die "opencode session.create failed: $(jq -r '.message // empty' <<<"$out" 2>/dev/null || true)${out:+ }"
+      fi
+      sid=$(jq -r '.data.id // empty' <<<"$out")
+      [ -n "$sid" ] || die "opencode session.create gave no session id: $out"
+      agent_args=(-s "$sid" ${agent_args[@]+"${agent_args[@]}"})
+    fi
     local created tab
     created=$(herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "$worker_cwd" --label "$name" --no-focus)
     pane=$(jq -r '.result.root_pane.pane_id' <<<"$created")
@@ -268,6 +335,7 @@ cmd_delegate() {
     [ -n "$pane" ] && [ "$pane" != null ] || die "tab create failed: $created"
     # The new pane's shell may not be at its prompt yet; retry briefly.
     local start_cmd=(herdr agent start "$name" --kind "$kind" --pane "$pane")
+    [ "$oc2" = true ] && agent_args=(--standalone ${agent_args[@]+"${agent_args[@]}"})
     [ ${#agent_args[@]} -gt 0 ] && start_cmd+=(-- "${agent_args[@]}")
     local tries=0
     until "${start_cmd[@]}" >/dev/null 2>&1; do
@@ -275,6 +343,7 @@ cmd_delegate() {
       [ "$tries" -lt 10 ] || { "${start_cmd[@]}" >/dev/null; break; }
       sleep 0.5
     done
+    [ "$oc2" = false ] || wait_opencode_ready "$name"
   fi
 
   # A live worker keeps whatever model it was started with — you cannot change

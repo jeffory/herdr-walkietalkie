@@ -85,6 +85,25 @@ different model gets its own worker instead of reusing a mismatched one. A
 worker that is already running cannot change model, so `--model` alongside an
 explicit `--name` that resolves to a live worker is ignored, with a warning.
 
+### OpenCode 2.x
+
+OpenCode 2's TUI refuses `--model` and `--agent`, and by default attaches every
+pane to one shared background service. So when `opencode --version` reports 2
+or later, `wt delegate` makes the worker's session first
+(`opencode api --standalone session.create`, run from `/tmp`), putting the
+model (`provider/id`, optionally `#variant`) and agent there, then starts the
+full TUI as `opencode --standalone -s <session>`. Every v2 launch is
+`--standalone`: a private server per worker, never a shared one. `--model`/`-m`
+(from `--model` or a tier) and `--agent` are taken out of the launch args; the
+rest pass through. A typed `-s`/`--session`/`-c`/`--continue` opens on that
+session's own model, so combining one with a model or agent is refused; alone
+it skips `session.create`. If `session.create` fails, wt prints opencode's
+message and starts nothing. wt waits (up to `WT_READY_TIMEOUT`, default 90 s)
+for the TUI's footer `ctrl+p commands` and a prompt-box line `<Agent> · <model>`
+without `(unavailable)` before the first prompt. Busy state comes from herdr's
+OpenCode integration, as for any agent. OpenCode 1.x keeps its bare launch and
+`--model`.
+
 ## Knowing when a worker is done
 
 Nothing wakes an idle orchestrator, so a worker that finishes after the
