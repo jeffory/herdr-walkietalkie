@@ -184,22 +184,43 @@ opencode_major() {
 is_opencode_v2() { [ "$(opencode_major)" -ge 2 ] 2>/dev/null; }
 
 # Ready on 2.x (measured): the footer `ctrl+p commands` is up and the prompt
-# box's own line `<Agent> · <model>` has no `(unavailable)`. The footer alone
-# is a few hundred ms early, and Enter is refused until the model resolves.
-# The box line is among the screen's last lines (assistant replies repeat the
-# same words higher up). Gives up after WT_READY_TIMEOUT s and carries on: the
-# bootstrap's own landed-check retries.
+# box itself names a model that resolved. The box is the run of `┃` lines
+# directly above the last `╹▀▀▀` border; one of them holds `<Agent> · <model>`
+# and none holds `(unavailable)`. Anything higher up is transcript: a reply's
+# footer repeats the same words. Joined lines are read as a whole, so a box
+# line that wrapped (its `(unavailable)` on the next `┃` line) still counts.
+# Sets OC_BOX to the box's text. On timeout returns 1 with OC_READY_ERR set;
+# the caller must not prompt: v2 refuses Enter until the model resolves, and a
+# retry would append to the text left in the composer.
+OC_BOX="" OC_READY_ERR=""
+opencode_box_ready() { # screen on stdin
+  local -a lines=(); local line i border=-1 j footer=0
+  while IFS= read -r line; do lines+=("$line"); done
+  for ((i=0; i<${#lines[@]}; i++)); do
+    [[ "${lines[i]}" == *'ctrl+p commands'* ]] && footer=1
+    [[ "${lines[i]}" =~ ^[[:space:]]*╹▀ ]] && border=$i
+  done
+  OC_BOX=""
+  [ "$border" -ge 0 ] || return 1
+  for ((j=border-1; j>=0; j--)); do
+    [[ "${lines[j]}" =~ ^[[:space:]]*┃ ]] || break
+    OC_BOX="${lines[j]}${OC_BOX:+ $OC_BOX}"
+  done
+  [ "$footer" = 1 ] && [ -n "$OC_BOX" ] && [[ "$OC_BOX" == *' · '* ]] && [[ "$OC_BOX" != *'(unavailable)'* ]]
+}
 wait_opencode_ready() { # name
   local name="$1" limit="${WT_READY_TIMEOUT:-90}" i screen
   for ((i=0; i<limit; i++)); do
-    screen=$(herdr agent read "$name" --source recent-unwrapped --lines 40 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 8 || true)
-    if grep -qF 'ctrl+p commands' <<<"$screen" \
-       && grep -E '┃[[:space:]]+[^[:space:]]+ · ' <<<"$screen" | grep -qv '(unavailable)'; then
-      return 0
-    fi
+    screen=$(herdr agent read "$name" --source recent-unwrapped --lines 40 2>/dev/null || true)
+    opencode_box_ready <<<"$screen" && return 0
     sleep 1
   done
-  echo "wt: $name's OpenCode TUI not ready after ${limit}s — prompting anyway" >&2
+  OC_READY_ERR="OpenCode 2 never became ready in ${limit}s"
+  if [[ "$OC_BOX" == *'(unavailable)'* ]]; then
+    OC_READY_ERR="opencode can't use this session's model (${OC_BOX//┃/}); nothing was prompted"
+  fi
+  OC_READY_ERR="${OC_READY_ERR//  / }; pane $name is still open — wt clean removes it"
+  return 1
 }
 
 # `herdr agent prompt` frequently types the text into the target without
@@ -264,6 +285,14 @@ cmd_delegate() {
     done
     agent_args=(${rest[@]+"${rest[@]}"})
     [ -z "$model" ] || oc_model="$model"
+    if [ "$oc_session" = false ] && [ -n "$oc_model" ]; then
+      local oc_ref="${oc_model%%#*}"
+      case "$oc_ref" in
+        /*|*/|"") die "\"$oc_model\" isn't an opencode model (provider/model)";;
+        */*) ;;
+        *) die "\"$oc_model\" isn't an opencode model (provider/model)";;
+      esac
+    fi
     if [ "$oc_session" = true ] && { [ -n "$oc_model" ] || [ -n "$oc_agent" ]; }; then
       die "OpenCode 2 opens a typed session (-s/--session/-c/--continue) on the session's own model and agent, so --model/--agent can't be combined with it"
     fi
@@ -283,7 +312,7 @@ cmd_delegate() {
   local id; id=$(new_id)
   printf '%s\n' "$task" > "$TASKS/$id.md"
 
-  local pane="" wt_path="" wt_ws=""
+  local pane="" wt_path="" wt_ws="" ready_err=""
   if [ -z "$name" ] && [ "$dispose" = false ] && [ "$worktree" = false ]; then
     name=$(find_reusable "$reuse_key" "$model" || true)
   fi
@@ -321,11 +350,17 @@ cmd_delegate() {
                 + (if ($mv|length)>1 then {variant:$mv[1:]|join("#")} else {} end))}
           end)')
       # From /tmp: a one-shot server opened in a repo reads that repo's config.
-      if ! out=$(cd /tmp && opencode api --standalone session.create -d "$body" 2>/dev/null); then
-        die "opencode session.create failed: $(jq -r '.message // empty' <<<"$out" 2>/dev/null || true)${out:+ }"
+      local lefts="" errf; errf=$(mktemp)
+      [ -z "$wt_path" ] || lefts="; worktree left at $wt_path — remove it with git worktree remove"
+      if ! out=$(cd /tmp && opencode api --standalone session.create -d "$body" 2>"$errf"); then
+        local why; why=$(jq -r '.message // empty' <<<"$out" 2>/dev/null || true)
+        [ -n "$why" ] || why=$(grep -v '^[[:space:]]*$' "$errf" | tail -n 1 || true)
+        rm -f "$errf"
+        die "opencode session.create failed: ${why:-no message}$lefts"
       fi
+      rm -f "$errf"
       sid=$(jq -r '.data.id // empty' <<<"$out")
-      [ -n "$sid" ] || die "opencode session.create gave no session id: $out"
+      [ -n "$sid" ] || die "opencode session.create gave no session id: $out$lefts"
       agent_args=(-s "$sid" ${agent_args[@]+"${agent_args[@]}"})
     fi
     local created tab
@@ -343,7 +378,7 @@ cmd_delegate() {
       [ "$tries" -lt 10 ] || { "${start_cmd[@]}" >/dev/null; break; }
       sleep 0.5
     done
-    [ "$oc2" = false ] || wait_opencode_ready "$name"
+    [ "$oc2" = false ] || wait_opencode_ready "$name" || ready_err="$OC_READY_ERR"
   fi
 
   # A live worker keeps whatever model it was started with — you cannot change
@@ -360,6 +395,9 @@ cmd_delegate() {
 
   deleg_set "$id" "$(jq -n --arg name "$name" --arg kind "$reuse_key" --arg model "$model" --arg pane "$pane" --arg tab "${tab:-}" --arg wtp "$wt_path" --arg wtws "$wt_ws" --argjson d "$dispose" \
     '{name:$name, kind:$kind, model:$model, pane:$pane, tab:$tab, worktree:$wtp, worktree_ws:$wtws, dispose:$d, created_by_wt:($pane != "")}')"
+
+  # The worker is recorded first, so wt clean finds its pane.
+  [ -z "$ready_err" ] || die "$ready_err"
 
   # A finished worker is invisible until someone looks, and an orchestrator that
   # moved on never looks again. Ask the worker to poke the pane that delegated —

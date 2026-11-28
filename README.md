@@ -94,13 +94,16 @@ or later, `wt delegate` makes the worker's session first
 model (`provider/id`, optionally `#variant`) and agent there, then starts the
 full TUI as `opencode --standalone -s <session>`. Every v2 launch is
 `--standalone`: a private server per worker, never a shared one. `--model`/`-m`
-(from `--model` or a tier) and `--agent` are taken out of the launch args; the
+(from `--model` or a tier; on 2.x it must be `provider/model`, e.g.
+`opencode-go/kimi-k2`, or wt refuses it — a bare `kimi-k2` is a 1.x spelling) and `--agent` are taken out of the launch args; the
 rest pass through. A typed `-s`/`--session`/`-c`/`--continue` opens on that
 session's own model, so combining one with a model or agent is refused; alone
 it skips `session.create`. If `session.create` fails, wt prints opencode's
 message and starts nothing. wt waits (up to `WT_READY_TIMEOUT`, default 90 s)
-for the TUI's footer `ctrl+p commands` and a prompt-box line `<Agent> · <model>`
-without `(unavailable)` before the first prompt. Busy state comes from herdr's
+for the footer `ctrl+p commands` and a prompt box (the `┃` lines above the last
+`╹▀▀▀` border) naming `<Agent> · <model>` with no `(unavailable)` before the
+first prompt. If that never happens wt prompts nothing (v2 would keep the text
+in the composer), says why, and leaves the pane and record for `wt clean`. Busy state comes from herdr's
 OpenCode integration, as for any agent. OpenCode 1.x keeps its bare launch and
 `--model`.
 

@@ -4,3 +4,5 @@
 reasoning = claude --model opus
 coding    = opencode --model opencode/kimi-k2
 review    = claude --model sonnet
+# OpenCode 2.x needs provider/model in a tier (e.g. opencode --model opencode-go/kimi-k2);
+# 1.x also accepts a bare model name.
